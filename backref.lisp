@@ -1257,7 +1257,8 @@ The second value is true when the rewrite removes every reference."
       (values nil t))))
 
 (declaim (inline call-with-are-backref-scratch))
-(defun call-with-are-backref-scratch (needed wide-variable-p text workspace function)
+(defun call-with-are-backref-scratch (needed wide-variable-p text workspace function
+                                    &optional dissection-width)
   (declare (dynamic-extent function))
   (let* ((*are-backref-frontier*
            (when (plusp needed)
@@ -1267,7 +1268,9 @@ The second value is true when the rewrite removes every reference."
                    (make-array needed :element-type 'fixnum)))))
          (*are-backref-endpoints*
            (when wide-variable-p
-             (let* ((needed-bits (are-backref-endpoint-workspace-size text))
+             (let* ((needed-bits (if dissection-width
+                                     (* 2 (1+ dissection-width))
+                                     (are-backref-endpoint-workspace-size text)))
                     (cached (when workspace (are-backref-workspace-endpoints workspace))))
                (if (and cached (>= (length cached) needed-bits))
                    cached

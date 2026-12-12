@@ -850,6 +850,32 @@
         (assert (equal (list (svref expected-starts 0) (svref expected-ends 0))
                        (multiple-value-list (match-span (compile-pattern pattern) text))))))))
 
+(defun test-capture-dissection-boundaries ()
+  ;; A preceding capture still fixes a split when it does not participate.
+  (dolist (spec '(("((a*(ab)?(.*))$)" "ab" nil 0 2 #(0 0 nil 1) #(2 2 nil 2))
+                  ("((a*(ab)?(.*))$)" "AB" t 0 2 #(0 0 nil 1) #(2 2 nil 2))
+                  ("(a*(ab)?(.*))*" "ab" nil 0 2 #(0 nil 1) #(2 nil 2))
+                  ("(a*(ab)?(.*))*" "" nil 0 0 #(0 nil 0) #(0 nil 0))
+                  ("(a*(ab)?([^:]*):)*" "ab:ab:" nil 0 6 #(3 nil 4) #(6 nil 5))
+                  ("(?<=x)((a*(ab)?(.*))$)" "xab" nil 1 3 #(1 1 nil 2) #(3 3 nil 3))))
+    (destructuring-bind (pattern subject fold begin finish expected-starts expected-ends) spec
+      (let* ((scanner (create-scanner pattern :case-insensitive-mode fold))
+             (scanner-into (create-scanner-into pattern :case-insensitive-mode fold))
+             (text (concatenate 'string ">" subject "<"))
+             (end (1+ (length subject)))
+             (starts (make-array (length expected-starts)))
+             (ends (make-array (length expected-ends))))
+        (flet ((shift (offsets)
+                 (map 'vector (lambda (offset) (when offset (1+ offset))) offsets)))
+          (assert (equalp (list begin finish expected-starts expected-ends)
+                          (multiple-value-list (scan scanner subject)))
+                  () "Wrong capture dissection for ~s on ~s" pattern subject)
+          (assert (equal (list (1+ begin) (1+ finish) (length starts))
+                         (multiple-value-list (scan-into scanner-into text starts ends
+                                                          :start 1 :end end))))
+          (assert (equalp starts (shift expected-starts)))
+          (assert (equalp ends (shift expected-ends))))))))
+
 (defun test-compile-work-budget-and-min-width ()
   ;; Nested bounded repeats must respect the global direct-VM compile budget
   ;; rather than expanding exponentially, and minimum-width calculation must saturate.
@@ -1212,6 +1238,7 @@
 (defun run-tests ()
   (test-direct-vm-alternation-greediness)
   (test-direct-vm-capture-width-order)
+  (test-capture-dissection-boundaries)
   (test-compile-work-budget-and-min-width)
   (test-create-scanner-compile-time-contracts)
   (test-branch-dfa-concurrency)

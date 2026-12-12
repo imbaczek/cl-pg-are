@@ -52,6 +52,66 @@ an NFA capture plan within +ARE-COMPILE-WORK-LIMIT+."
         (and (<= (are-nfa-build-steps selected fold) +are-compile-work-limit+)
              (are-capture-plan-supported-p selected)))))
 
+(defstruct scan-capture-layout
+  (count 0 :read-only t)
+  (entries nil :read-only t)
+  (frontier-size 0 :read-only t)
+  (wide-variable-p nil :read-only t)
+  (lookarounds nil :read-only t)
+  (slice-safe-p nil :read-only t))
+
+(defun scan-capture-plans (tree fold lookarounds source count &optional known-supported)
+  (flet ((individual-plans ()
+           (loop for index from 1 to count
+                 collect (scan-capture-plan tree index fold lookarounds source))))
+    ;; Preserve compile-time rejections where support was not established.
+    (let ((individual (unless known-supported (individual-plans))))
+      (or (when (> count 1)
+            ;; An earlier capture is a dissection boundary for later captures.
+            ;; Keep the original capture tree intact when building the layout.
+            (let* ((program (are-build-capture-sequence (list :sequence tree) fold lookarounds
+                                                       (not (null lookarounds)) t))
+                   (steps (when program (are-capture-sequence-steps program)))
+                   (entries (when (and steps (null (rest steps)))
+                              (are-capture-sequence-step-nested-captures (first steps)))))
+              (when (and entries (= (are-capture-sequence-capture-count program) count))
+                (make-scan-capture-layout
+                 :count count
+                 :entries entries
+                 :frontier-size (are-capture-sequence-frontier-size program)
+                 :wide-variable-p (are-capture-sequence-wide-variable-p program)
+                 :lookarounds lookarounds
+                 :slice-safe-p (not (are-backref-constrained-p tree))))))
+          individual
+          (when known-supported (individual-plans))))))
+
+(defun run-scan-capture-layout (layout subject begin end offset starts ends origins next-origins source)
+  (let* ((count (scan-capture-layout-count layout))
+         (local-starts (make-array count :element-type 'fixnum :initial-element -1))
+         (local-ends (make-array count :element-type 'fixnum :initial-element -1))
+         (budget (make-array 1 :element-type 'fixnum :initial-element most-positive-fixnum)))
+    (declare (dynamic-extent local-starts local-ends budget))
+    (unless (catch 'are-backref-budget
+              (call-with-are-backref-scratch
+               (scan-capture-layout-frontier-size layout) (scan-capture-layout-wide-variable-p layout)
+               subject nil
+               (lambda ()
+                 (call-with-are-lookarounds
+                  (scan-capture-layout-lookarounds layout) subject nil nil
+                  (lambda ()
+                    (are-store-nested-captures (scan-capture-layout-entries layout) subject begin end
+                                              local-starts local-ends nil origins next-origins budget)
+                    t)
+                  *are-backref-frontier*))
+               ;; Nested splits reuse two endpoint bitsets within this span.
+               (- end begin)))
+      (error 'unsupported-pattern :pattern source))
+    (dotimes (index count)
+      (let ((start (aref local-starts index)))
+        (when (>= start 0)
+          (setf (svref starts index) (+ offset start)
+                (svref ends index) (+ offset (aref local-ends index))))))))
+
 (defun scan-subject (text start end)
   ;; The bounded slice is the whole subject for anchors and assertions.
   (check-type text string)
@@ -131,13 +191,15 @@ an NFA capture plan within +ARE-COMPILE-WORK-LIMIT+."
 (defun scan-captures-slice-safe-p (captures)
   ;; Dissection against the original string is safe only when assertions
   ;; cannot observe context outside the selected subject slice.
-  (every (lambda (plan)
-           (or (consp plan)
-               (and (scan-dissection plan)
-                    (etypecase plan
-                      (are-nfa (zerop (are-nfa-assertions plan)))
-                      (are-wide-nfa (not (scan-wide-assertions-p plan)))))))
-         captures))
+  (if (scan-capture-layout-p captures)
+      (scan-capture-layout-slice-safe-p captures)
+      (every (lambda (plan)
+               (or (consp plan)
+                   (and (scan-dissection plan)
+                        (etypecase plan
+                          (are-nfa (zerop (are-nfa-assertions plan)))
+                          (are-wide-nfa (not (scan-wide-assertions-p plan)))))))
+             captures)))
 
 (defun run-scan-whole-slice (whole text start end origins next-origins)
   (declare (type simple-string text) (type fixnum start end))
@@ -457,7 +519,10 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
         (captures-cell (unless lazy-captures-fn (cons captures (scan-captures-slice-safe-p captures))))
         (minimum-width (max min-width
                             (if (are-wide-nfa-p whole) (are-wide-nfa-minimum-width whole) 0)))
-        (capture-count (or lazy-capture-count (length captures)))
+        (capture-count (or lazy-capture-count
+                           (if (scan-capture-layout-p captures)
+                               (scan-capture-layout-count captures)
+                               (length captures))))
         (captures-lock (when lazy-captures-fn (%make-lock "pg-are-captures"))))
     (lambda (text start end)
       (block make-scan-function-hit
@@ -510,22 +575,26 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
                              (offset (if direct-captures 0 start))
                              (starts (if (plusp capture-count) (make-array capture-count :initial-element nil) #()))
                              (ends (if (plusp capture-count) (make-array capture-count :initial-element nil) #())))
-                        (loop for plan in cap-plans
-                              for index from 0
-                              for dissection = (scan-dissection plan)
-                              do (cond ((consp plan)
-                                        (setf (svref starts index) (+ match-start (car plan))
-                                              (svref ends index) (- match-end (cdr plan))))
-                                       (dissection
-                                        (multiple-value-bind (first last)
-                                            (scan-dissect plan dissection subject (- match-start offset)
-                                                          (- match-end offset) origins next-origins)
-                                          (when first
-                                            (setf (svref starts index) (+ offset first)
-                                                  (svref ends index) (+ offset last)))))
-                                       ((extract plan subject)
-                                        (setf (svref starts index) (+ offset (aref span 0))
-                                              (svref ends index) (+ offset (aref span 1))))))
+                        (if (scan-capture-layout-p cap-plans)
+                            (run-scan-capture-layout cap-plans subject (- match-start offset)
+                                                     (- match-end offset) offset starts ends
+                                                     origins next-origins source)
+                            (loop for plan in cap-plans
+                                  for index from 0
+                                  for dissection = (scan-dissection plan)
+                                  do (cond ((consp plan)
+                                            (setf (svref starts index) (+ match-start (car plan))
+                                                  (svref ends index) (- match-end (cdr plan))))
+                                           (dissection
+                                            (multiple-value-bind (first last)
+                                                (scan-dissect plan dissection subject (- match-start offset)
+                                                              (- match-end offset) origins next-origins)
+                                              (when first
+                                                (setf (svref starts index) (+ offset first)
+                                                      (svref ends index) (+ offset last)))))
+                                           ((extract plan subject)
+                                            (setf (svref starts index) (+ offset (aref span 0))
+                                                  (svref ends index) (+ offset (aref span 1)))))))
                         (values match-start match-end starts ends)))))))))))))
 
 (defstruct branch-lazy-dfa
@@ -2356,8 +2425,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                              (let ((whole (scan-program whole-tree nil nil source)))
                                (make-scan-function
                                 whole
-                                (loop for index from 1 to count
-                                      collect (scan-capture-plan tree index nil nil source))
+                                (scan-capture-plans tree nil nil source count fast-ok)
                                 source)))))
                (if fast-ok
                    (make-lazy-scan-fallback build)
@@ -2422,14 +2490,13 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
         (minimum-width (max min-width
                             (if (are-wide-nfa-p whole) (are-wide-nfa-minimum-width whole) 0)))
         (fallback
-          (let ((fast-ok (loop for index from 1 to count
-                               always (scan-capture-plan-fast-p resolved index fold)))
-                (build (lambda ()
-                         (make-scan-function whole
-                                             (loop for index from 1 to count
-                                                   collect (scan-capture-plan resolved index fold nil source))
-                                             source min-width req-lit req-lit-fold
-                                             req-char0 req-delta req-char1))))
+          (let* ((fast-ok (loop for index from 1 to count
+                                always (scan-capture-plan-fast-p resolved index fold)))
+                 (build (lambda ()
+                          (make-scan-function whole
+                                              (scan-capture-plans resolved fold nil source count fast-ok)
+                                              source min-width req-lit req-lit-fold
+                                              req-char0 req-delta req-char1))))
             (if fast-ok
                 (make-lazy-scan-fallback build)
                 (funcall build)))))
@@ -2757,13 +2824,11 @@ such as (?:[A-Z][a-z]+\\s*){10,100}, and return an AVX2-prefiltered linear-time 
                                      (make-scan-function
                                       whole nil source min-width req-lit req-lit-fold req-c0 req-d req-c1
                                       (lambda ()
-                                        (loop for index from 1 to count
-                                              collect (scan-capture-plan resolved index fold nil source)))
+                                        (scan-capture-plans resolved fold nil source count t))
                                       count)
                                      (make-scan-function
                                       whole
-                                      (loop for index from 1 to count
-                                            collect (scan-capture-plan resolved index fold lookarounds source))
+                                      (scan-capture-plans resolved fold lookarounds source count)
                                       source min-width req-lit req-lit-fold req-c0 req-d req-c1))))))))
                count direct-into))))))))
 
