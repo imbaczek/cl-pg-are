@@ -192,6 +192,48 @@
     (assert (not (match-p pattern text :poll (lambda () (incf polls)))))
     (assert (>= polls 20))))
 
+(defun test-poll-cancellation-workspace ()
+  (flet ((check (pattern workspace text expected-span cancel-after)
+           (dolist (api '(match-p match-span))
+             (let ((polls 0))
+               (assert
+                (eq :cancelled
+                    (catch 'cancel
+                      (funcall api pattern text :workspace workspace
+                               :poll (lambda ()
+                                       (when (>= (incf polls) cancel-after)
+                                         (throw 'cancel :cancelled))))
+                      :completed))
+                () "~A completed before polling enough to cancel on ~D characters."
+                api (length text))
+               (if (eq api 'match-p)
+                   (assert (eq (not (null (first expected-span)))
+                               (not (null (match-p pattern text :workspace workspace)))))
+                   (assert (equal expected-span
+                                  (multiple-value-list
+                                   (match-span pattern text :workspace workspace)))))))))
+    (dolist (element-type '(base-char character))
+      (dolist (width '(4095 4096 4097))
+        (let* ((literal (make-string width :initial-element #\a))
+               (pattern (compile-pattern (concatenate 'string literal "$") :ignore-case t))
+               (text (make-array (1+ width) :element-type element-type :initial-element #\A))
+               (workspace (make-workspace pattern (length text)))
+               ;; Above the boundary, require a callback after the initial one.
+               (cancel-after (if (> width 4096) 2 1)))
+          (setf (char text 0) #\b)
+          (check pattern workspace text (list 1 (length text)) cancel-after)
+          (setf (char text width) #\b)
+          (check pattern workspace text '(nil nil) cancel-after)
+          (setf (char text width) #\A)
+          (assert (equal (list 1 (length text))
+                         (multiple-value-list (match-span pattern text :workspace workspace)))))))
+    ;; Reuse scratch after interrupting an execution with capture and lookaround work.
+    (let* ((width 9000)
+           (text (concatenate 'string (make-string width :initial-element #\a) "b"))
+           (pattern (compile-pattern "^(a+(?=b))b$"))
+           (workspace (make-workspace pattern (length text))))
+      (check pattern workspace text (list 0 width) 2))))
+
 (defun test-displaced-fixed-filters ()
   (dolist (element-type '(base-char character))
     (let ((text (make-array 9000 :element-type element-type :initial-element #\a)))
@@ -1192,6 +1234,7 @@
   (test-stable-nfa-runs)
   (test-stable-nfa-poll-boundary)
   (test-long-literal-poll-boundaries)
+  (test-poll-cancellation-workspace)
   (test-displaced-fixed-filters)
   (test-optimization-fast-paths)
   (test-prefilter-dfa-and-lookarounds)
