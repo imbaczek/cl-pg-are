@@ -46,8 +46,10 @@
 (asdf:defsystem "pg-are/tests"
   :depends-on ("pg-are")
   :serial t
-  :components ((:file "tests") (:file "rebar-tests"))
+  :components ((:file "tests") (:file "rebar-tests")
+               (:file "postgres-cases") (:file "postgres-tests"))
   :perform (asdf:test-op (op system)
                          (declare (ignore op system))
                          (uiop:symbol-call :pg-are-tests :run-tests)
-                         (uiop:symbol-call :pg-are-tests :run-rebar-tests)))
+                         (uiop:symbol-call :pg-are-tests :run-rebar-tests)
+                         (uiop:symbol-call :pg-are-tests :run-postgres-tests)))

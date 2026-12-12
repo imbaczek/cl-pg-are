@@ -34,6 +34,33 @@ too complex to check efficiently.” The `muffle-conditions` line hides those
 notes for this invocation while leaving warnings, errors, and test failures
 visible. Remove that line to see the optimization diagnostics.
 
+The separate `pg-are/tests` system includes PostgreSQL regression cases and
+reduced Rebar workloads. Loading `pg-are` alone leaves the test code and
+fixtures unloaded. Running the tests requires only SBCL and ASDF.
+
+### Refreshing PostgreSQL cases
+
+Each row in [postgres-cases.lisp](postgres-cases.lisp) records the source
+SQL line number, pattern, subject, case-folding flag and expected result.
+The [importer](tools/import-postgres-tests.py) reads PostgreSQL's checked-in
+results, so it needs no running database. To reproduce the table with Python
+3.10+ and a PostgreSQL checkout containing the [pinned source files](https://github.com/postgres/postgres/tree/45762084545ec14dbbe66ace1d69d7e89f8978ac/src/test/modules/test_regex),
+run
+
+```sh
+python3 tools/import-postgres-tests.py ../postgres/src/test/modules/test_regex \
+  > postgres-cases.lisp.new && mv postgres-cases.lisp.new postgres-cases.lisp
+```
+
+The table covers 618 of 669 calls in `test_regex.sql`. The remaining 51 use
+partial-match reporting (28), execution flags unavailable through this API
+(12), synthetic collation rules (6), or invalid harness flag combinations (5).
+
+When updating the upstream revision, review changes to both input files,
+update `SOURCE_COMMIT` and `SOURCE_HASHES` in the importer, then regenerate
+the table and run the suite. Add local regressions to `tests.lisp` so they
+survive regeneration.
+
 ## Usage
 
 `pg-are` exposes two matching interfaces: a low-level pattern/workspace API for
@@ -193,4 +220,4 @@ correctness checks, and measurement details.
 ## License
 
 See [LICENSE](LICENSE) for the PostgreSQL License and [are.lisp](are.lisp)
-for the Henry Spencer and Tcl notices that apply to adapted code.
+for the Henry Spencer and Tcl notices that apply to adapted code and tests.
