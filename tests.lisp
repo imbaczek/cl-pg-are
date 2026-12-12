@@ -159,6 +159,39 @@
         (assert (match-p pattern text :poll (lambda () (incf polls))))
         (assert (= polls 2))))))
 
+(defun test-long-literal-poll-boundaries ()
+  (let ((literal (make-string 65536 :initial-element #\a)))
+    (dolist (fold '(nil t))
+      (dolist (anchored '(nil t))
+        (let* ((prefix (if anchored "b" (make-string 80 :initial-element #\b)))
+               (pattern (compile-pattern (if anchored (concatenate 'string literal "$") literal)
+                                         :ignore-case fold))
+               (text (concatenate 'simple-base-string prefix
+                                  (if fold (string-upcase literal) literal)))
+               (polls 0))
+          (assert (equal (list (length prefix) (length text))
+                         (multiple-value-list
+                          (match-span pattern text :poll (lambda () (incf polls))))))
+          (assert (>= polls 16))
+          (setf polls 0)
+          (assert (eq :cancelled
+                      (catch 'cancel
+                        (match-p pattern text :poll (lambda ()
+                                                      (when (= (incf polls) 3)
+                                                        (throw 'cancel :cancelled)))))))
+          ;; Leave the endpoint probes intact on the paired-literal path.
+          (setf (char text (- (length text) 2)) #\b
+                polls 0)
+          (assert (not (match-p pattern text :poll (lambda () (incf polls)))))
+          (assert (>= polls 16))))))
+  ;; Near-misses can do many comparisons without advancing the candidate by 4096.
+  (let ((pattern (compile-pattern (make-string 1024 :initial-element #\a)))
+        (text (make-string 1152 :initial-element #\a))
+        (polls 0))
+    (setf (char text 1000) #\b)
+    (assert (not (match-p pattern text :poll (lambda () (incf polls)))))
+    (assert (>= polls 20))))
+
 (defun test-displaced-fixed-filters ()
   (dolist (element-type '(base-char character))
     (let ((text (make-array 9000 :element-type element-type :initial-element #\a)))
@@ -754,6 +787,27 @@
                              (if ms (list (aref ss 0) (aref es 0)) '(nil nil)))
                       () "Mismatch between match-span and scan for ~s on ~s" pattern text))))))))
 
+(defun test-direct-vm-capture-width-order ()
+  ;; ARE chooses the enclosing group's endpoint before dissecting its children.
+  (dolist (spec '(("(a*(?:ab)?).*" "ab" #(0) #(2))
+                  ("^(a*(?:ab)?).*$" "ab" #(0) #(2))
+                  ("^(a*(ab)?)b*$" "ab" #(0 0) #(2 2))
+                  ("^(a*?(ab)??)b*$" "ab" #(0 nil) #(1 nil))
+                  ("^([a-z]+[0-9]+):(.+)$" "abc123:q" #(0 7) #(6 8))
+                  ("a*(?:ab)?(.*)" "ab" #(2) #(2))
+                  ("a*(ab)?(.*)" "ab" #(nil 1) #(nil 2))))
+    (destructuring-bind (pattern text expected-starts expected-ends) spec
+      (let ((starts (make-array (length expected-starts)))
+            (ends (make-array (length expected-ends))))
+        (assert (equalp (list 0 (length text) expected-starts expected-ends)
+                        (multiple-value-list (scan pattern text))))
+        (assert (equal (list 0 (length text) (length starts))
+                       (multiple-value-list (scan-into pattern text starts ends))))
+        (assert (equalp starts expected-starts))
+        (assert (equalp ends expected-ends))
+        (assert (equal (list (svref expected-starts 0) (svref expected-ends 0))
+                       (multiple-value-list (match-span (compile-pattern pattern) text))))))))
+
 (defun test-compile-work-budget-and-min-width ()
   ;; Nested bounded repeats must respect the global direct-VM compile budget
   ;; rather than expanding exponentially, and minimum-width calculation must saturate.
@@ -1115,6 +1169,7 @@
 
 (defun run-tests ()
   (test-direct-vm-alternation-greediness)
+  (test-direct-vm-capture-width-order)
   (test-compile-work-budget-and-min-width)
   (test-create-scanner-compile-time-contracts)
   (test-branch-dfa-concurrency)
@@ -1136,6 +1191,7 @@
   (test-vector-range-probes)
   (test-stable-nfa-runs)
   (test-stable-nfa-poll-boundary)
+  (test-long-literal-poll-boundaries)
   (test-displaced-fixed-filters)
   (test-optimization-fast-paths)
   (test-prefilter-dfa-and-lookarounds)

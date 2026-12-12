@@ -1266,13 +1266,80 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
 
 (declaim (ftype (function (t) t) direct-vm-eligible-p))
 
+(defun scan-class-single-ascii-range (node)
+  "If NODE is (:CLASS NIL #((lo . hi))) with 0 <= lo <= hi <= 127, return (VALUES lo hi)."
+  (when (and (consp node) (eq (first node) :class) (null (second node)))
+    (let ((ranges (third node)))
+      (when (and (simple-vector-p ranges) (= (length ranges) 1))
+        (let ((r (svref ranges 0)))
+          (when (<= 0 (car r) (cdr r) 127)
+            (values (car r) (cdr r))))))))
+
+(defun direct-vm-delimited-repeat-p (node next-node)
+  ;; A one-character repeat has a unique split if it excludes every
+  ;; possible first character of its mandatory successor.
+  (let ((node (loop for child = (are-nfa-unwrap-singleton-sequences node)
+                       then (are-nfa-unwrap-singleton-sequences (second child))
+                    while (and (consp child) (eq (first child) :capture))
+                    finally (return child)))
+        (code (are-leading-exact-code next-node)))
+    (when (and (consp node) (eq (first node) :repeat))
+      (let ((body (are-nfa-unwrap-singleton-sequences (second node))))
+        (cond ((and code (typep body '(unsigned-byte 32)))
+               (not (are-fixed-atom-p body code)))
+              ((and code (consp body) (eq (first body) :class))
+               (not (direct-vm-class-accepts-code-p body code)))
+              ((and (consp next-node) (eq (first next-node) :repeat)
+                    (plusp (third next-node)))
+               (multiple-value-bind (lo hi) (scan-class-single-ascii-range body)
+                 (multiple-value-bind (next-lo next-hi)
+                     (scan-class-single-ascii-range (second next-node))
+                   (and lo next-lo (or (< hi next-lo) (< next-hi lo)))))))))))
+
+(declaim (ftype (function (t &optional t) t) direct-vm-width-ordered-seq-p))
+
+(defun direct-vm-width-ordered-p (node)
+  ;; Given a fixed start, the VM can enumerate a fixed-width repeat's endpoints
+  ;; in ARE preference order. Other repetitions can trade off iteration widths.
+  (or (are-nfa-fixed-width node)
+      (case (first node)
+        (:capture (direct-vm-width-ordered-p (second node)))
+        (:sequence (direct-vm-width-ordered-seq-p (rest node)))
+        (:alternate (every #'direct-vm-width-ordered-p (rest node)))
+        (:repeat (or (are-nfa-fixed-width (second node))
+                     (and (eql (fourth node) 1)
+                          (direct-vm-width-ordered-p (second node))))))))
+
+(defun direct-vm-width-ordered-seq-p (nodes &optional end)
+  ;; A later variable-width child can overtake an earlier endpoint choice.
+  ;; Fixed-width nodes and runs bounded by a disjoint successor before any
+  ;; choice determine their endpoints from the input.
+  (loop with variable-width = nil
+        for tail on nodes until (eq tail end)
+        for child = (first tail)
+        always (or (are-nfa-fixed-width child)
+                   (and (not variable-width)
+                        (or (and (not (eq (rest tail) end))
+                                 (direct-vm-delimited-repeat-p child (second tail)))
+                            (progn
+                              (setf variable-width t)
+                              (direct-vm-width-ordered-p child)))))))
+
 (defun direct-vm-eligible-seq-p (nodes)
-  "Check every element of sequence NODES and reject any non-final element with
-mixed greedy+lazy preference (whose outer-first ARE split differs from local DFS)."
-  (loop for (child . tail) on nodes
-        always (and (or (null tail)
-                        (/= (direct-vm-effective-preference-bits child) 3))
-                    (direct-vm-eligible-p child))))
+  "Check each sequence split the VM must order for ARE capture dissection."
+  (loop with prefix = nodes
+        for tail on nodes
+        for child = (first tail)
+        for capture = (are-nfa-first-capture child)
+        unless (and (direct-vm-eligible-p child)
+                    (or (null (rest tail))
+                        (and (/= (direct-vm-effective-preference-bits child) 3)
+                             (or (not capture) (direct-vm-width-ordered-p child))))
+                    ;; Earlier captures have already fixed their splits.
+                    (or (not capture) (direct-vm-width-ordered-seq-p prefix tail)))
+          return nil
+        when capture do (setf prefix (rest tail))
+        finally (return t)))
 
 (defun direct-vm-eligible-p (node)
   "Check that NODE uses only constructs where single-pass backtracking matches ARE semantics."
@@ -2511,15 +2578,6 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
                                                (when (= cur-run min-len)
                                                  (return (extend (the fixnum (1+ (- p min-len)))))))
                                              (setf cur-run 0))))))))))))))))))
-
-(defun scan-class-single-ascii-range (node)
-  "If NODE is (:CLASS NIL #((lo . hi))) with 0 <= lo <= hi <= 127, return (VALUES lo hi)."
-  (when (and (consp node) (eq (first node) :class) (null (second node)))
-    (let ((ranges (third node)))
-      (when (and (simple-vector-p ranges) (= (length ranges) 1))
-        (let ((r (svref ranges 0)))
-          (when (<= 0 (car r) (cdr r) 127)
-            (values (car r) (cdr r))))))))
 
 (defun scan-try-group-repeat (resolved fold lookarounds count)
   "Recognize (?:[lo0-hi0][lo1-hi1]+<atom>*){min,max} (disjoint classes, greedy, 0 captures)

@@ -828,8 +828,9 @@ The final load stays in bounds and masks lanes already visited."
          (last-start (- subject-end width))
          (start (if (and anchored-end (not anchored-start)) last-start subject-start))
          (limit (if (or anchored-start anchored-end) start last-start))
-         (seek-p (>= (- limit start) 64)))
-    (declare (type fixnum width last-start start limit) (ignorable seek-p))
+         (seek-p (>= (- limit start) 64))
+         (until-poll 4096))
+    (declare (type fixnum width last-start start limit until-poll) (ignorable seek-p))
     (when (or (< last-start subject-start)
               (and anchored-start anchored-end (> last-start subject-start)))
       (return-from are-literal-find nil))
@@ -853,7 +854,18 @@ The final load stays in bounds and masks lanes already visited."
               (when (string= pattern text :start1 first :end1 last :start2 candidate :end2 end)
                 (return-from are-literal-find (values candidate end)))
               (setf start (1+ candidate)))))))
-    (macrolet ((scan (fold)
+    (macrolet ((matches (fold polling skip-first)
+                 `(loop for index of-type fixnum from ,(if skip-first '(1+ first) 'first) below last
+                        for target of-type fixnum from ,(if skip-first '(1+ offset) 'offset)
+                        ,@(when polling
+                            '(do (when (zerop (decf until-poll))
+                                   (funcall poll)
+                                   (setf until-poll 4096))))
+                        always ,(if fold
+                                    '(char= (are-fold-c (char pattern index))
+                                            (are-fold-c (char text target)))
+                                    '(char= (char pattern index) (char text target)))))
+               (scan (fold)
                  `(let* ((first-char (char pattern first))
                          (leading (if ,fold (are-fold-c first-char) first-char))
                          (uppercase (are-leading-uppercase leading ,fold))
@@ -887,15 +899,7 @@ The final load stays in bounds and masks lanes already visited."
                                                               c0 c1 delta fold0 fold1 poll)))
                                                     (unless hit (return))
                                                     (setf offset (the fixnum (- (the fixnum hit) pos0))))))
-                                            ,(if fold
-                                                 `(loop for index of-type fixnum from first below last
-                                                        for target of-type fixnum from offset
-                                                        for expected = (char pattern index)
-                                                        for actual = (char text target)
-                                                        always (char= (are-fold-c expected) (are-fold-c actual)))
-                                                 `(loop for index of-type fixnum from first below last
-                                                        for target of-type fixnum from offset
-                                                        always (char= (char pattern index) (char text target)))))
+                                            (if poll (matches ,fold t nil) (matches ,fold nil nil)))
                                     return (values offset (the fixnum (+ offset width))))))
                         (loop for offset of-type fixnum from start to limit
                               do (when (and poll (zerop (logand offset 4095))) (funcall poll))
@@ -906,15 +910,7 @@ The final load stays in bounds and masks lanes already visited."
                                                        (or (are-seek-literal leading text (1+ offset)
                                                                              (1+ limit) poll nil uppercase)
                                                            (return)))))
-                                        ,(if fold
-                                             `(loop for index of-type fixnum from (1+ first) below last
-                                                    for target of-type fixnum from (1+ offset)
-                                                    for expected = (char pattern index)
-                                                    for actual = (char text target)
-                                                    always (char= (are-fold-c expected) (are-fold-c actual)))
-                                             `(loop for index of-type fixnum from (1+ first) below last
-                                                    for target of-type fixnum from (1+ offset)
-                                                    always (char= (char pattern index) (char text target)))))
+                                        (if poll (matches ,fold t t) (matches ,fold nil t)))
                                 return (values offset (the fixnum (+ offset width)))))))
                (dispatch ()
                  '(if ignore-case (scan t) (scan nil))))
