@@ -116,6 +116,30 @@
       (6 (list pattern (concatenate 'string text text) fold))
       (7 (list pattern text (not fold))))))
 
+(defparameter *field-pattern* "^([A-F]+):([^:]+):([0-9]*):([^:]*):([YN]):([0-9]+)$")
+
+(defun short-field-cases ()
+  ;; Keep malformed records inside the short scanner's length window.
+  ;; Change one constraint at a time so earlier checks cannot mask later ones.
+  (append
+   (loop for size in '(32 33 47 62 63)
+         append (loop for (first tail) in
+                      '(("AB" ":12::N:4") ("AB" ":::Y:4") ("AB" ":12:notes:N:4")
+                        ("AB" ":12:N:4") ("AB" ":12:::N:4") ("" ":12::N:4")
+                        ("AB" ":12:::4") ("AB" ":12::NN:4") ("AB" ":12::N:")
+                        ("AZ" ":12::N:4") ("AB" ":1x::N:4") ("AB" ":12::N:4x"))
+                      for width = (- size (length first) 1 (length tail))
+                      collect (list *field-pattern*
+                                    (concatenate 'string first ":" (make-string width :initial-element #\x) tail)
+                                    nil)))
+   ;; Exercise the top field bit and the endpoint at byte 63 together.
+   (loop with pattern = (format nil "^~{~A:~}([AB])$" (make-list 31 :initial-element "([^:]*)"))
+         for last in '("B" "C" "AB" "")
+         collect (list pattern
+                       (concatenate 'string (make-string (- 32 (length last)) :initial-element #\q)
+                                    (make-string 31 :initial-element #\:) last)
+                       nil))))
+
 (defun field-case ()
   ;; The short field scanner accepts records of 32 through 63 bytes.
   (let* ((size (choose #(31 32 33 47 62 63 64)))
@@ -125,7 +149,7 @@
       (0 (setf (char row (random size)) #\:))
       (1 (setf (char row (- size 3)) #\Z))
       (2 (setf (char row 1) #\:)))
-    (list "^([A-F]+):([^:]+):([0-9]*):([^:]*):([YN]):([0-9]+)$" row nil)))
+    (list *field-pattern* row nil)))
 
 (defun capture-case ()
   ;; Multiple splits can give the same whole match. Vary which splits
@@ -137,13 +161,60 @@
          (pattern (format nil (choose #("(~A)" "^(~A)$" "((~A)$)" "(~A)*" "(~A)+$")) body)))
     (list pattern (choose #("ab" "aab" "abab" "aaabb" "baab")) nil)))
 
+(defparameter *probe-examples*
+  ;; Keep enough distinct leading bytes to exercise the start-set probes.
+  '(("needle" "needle") ("[a-z][0-9][A-Z]" "a7Z")
+    ("id=([0-9]+) " "id=17 ") ("[a-z]{3,8}" "abcde")
+    ("alpha|alphabet|beta|gamma" "alphabet")
+    ("(?:elog|ereport)\\([A-Z]+," "ereport(ERROR,")
+    ("[acegikmo]+[0-9]" "a1") ("(?:a|c|e|g|i|k|m|o)[0-9]+" "a1")
+    ("[acegikmo]+!" "a!") ("[aeiou][0-9]+" "a1")
+    ("av|by|cu|di|ef|fg|gr|ht" "av") ("a|b|c|d|e|f|g|h" "h")
+    ("abc|defghijk" "abc") ("agggtaaa|tttaccct" "tttaccct")
+    ("Sherlock|Holmes|Watson|Irene|Adler" "Watson")
+    ("[a-z]xyz+" "axyz") ("[a-z]+ing" "running")
+    ("[a-q][^u-z]{13}x" "a1234567890123x")
+    ("[0-9]{1,3}:[0-9]{1,3}" "1:22") ("[0-9]+![A-Z]+" "1!A")
+    ("[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}" "1.2.3.4")
+    ("[a-z]+@[a-z]+" "a@b")
+    ("αλ|βμ|γν|δξ" "βμ") ("αλπ|βμρ|γνσ|δξτ" "δξτ")
+    ("[a-z]{13,}" "abcdefghijklmnop") ("[a-z]{6}" "abcdef")
+    ("id=([0-9]+);" "id=17;") ("ab[0-9]+!!" "ab7!!")
+    ("bat|dog|foo|zip|log|rag" "rag") ("λπ" "λπ")
+    ("ab" "ab") ("a1" "a1") ("1a" "1a") ("12" "12")))
+
+(defun probe-cases ()
+  ;; Long misses enter the skipping loops. Place hits both in a full word
+  ;; and in the scalar tail, including the shorter arm of unequal alternatives.
+  (let ((pad (make-string 320 :initial-element #\_)))
+    (append
+     (short-field-cases)
+     (loop for pattern in '("^([a-z]{6})" "^[a-z]{6}")
+           append (loop for prefix in '("abcdef" "abcde1")
+                        collect (list pattern (concatenate 'string prefix pad) nil)))
+     ;; False delimiters defeat the first-byte shortcut. Vary the hit
+     ;; across lanes, partial blocks and the tail of the search window.
+     (loop for offset in '(7 15 23 31 32 63 79 95 126 191 287)
+           append (loop for (pattern prefix hit) in
+                        '(("[0-9]+![A-Z]+" "_!" "1!A")
+                          ("id=([0-9]+);;" "id?" "id=123;;")
+                          ("a([0-9]+)!!" "a!" "a7!!")
+                          ("[a-z]{13,}" "abc_" "abcdefghijklmnop")
+                          ("[a-z]{33,}" "abc_" "abcdefghijklmnopqrstuvwxyzabcdefgh"))
+                        collect (list pattern
+                                      (concatenate 'string prefix (subseq pad (length prefix) offset)
+                                                   hit (subseq pad 0 48))
+                                      nil)))
+     (loop for (pattern hit) in *probe-examples*
+           for middle = (concatenate 'string (subseq pad 0 263) hit (subseq pad 263))
+           append (list (list pattern pad nil)
+                        (list pattern (concatenate 'string pad hit) nil)
+                        (list pattern middle nil)
+                        (list pattern (string-upcase middle) t))))))
+
 (defun boundary-case ()
-  (destructuring-bind (pattern hit)
-      (choose #(("needle" "needle") ("[a-z][0-9][A-Z]" "a7Z")
-                ("id=([0-9]+) " "id=17 ") ("[a-z]{3,8}" "abcde")
-                ("alpha|alphabet|beta|gamma" "alphabet")
-                ("(?:elog|ereport)\\([A-Z]+," "ereport(ERROR,")))
-    (let ((pad (make-string (choose #(15 16 17 31 32 33 63 64 65 127 128 255 256))
+  (destructuring-bind (pattern hit) (choose *probe-examples*)
+    (let ((pad (make-string (choose #(7 8 9 15 16 17 31 32 33 63 64 65 127 128 255 256))
                             :initial-element #\!)))
       (list pattern (concatenate 'string pad (if (zerop (random 3)) "" hit)) (zerop (random 4))))))
 

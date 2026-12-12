@@ -81,6 +81,30 @@ It tests ASCII subjects as both base and wide strings. Dedicated generators
 exercise ambiguous capture splits, delimited fields and matches around
 vector and short-string boundaries.
 
+To measure the fast paths separately, give each backend its own report directory.
+
+```sh
+for backend in auto swar swar-bmi2; do
+  tools/fuzz.sh --backend "$backend" --seed 42 --iterations 1000 \
+    --postgres ../postgres --coverage "fuzz-coverage/backends/$backend" || break
+done
+```
+
+The runner prints the selected backend. The default `auto` uses normal
+dispatch. Check for `Backend: avx2` when measuring SIMD. Both SWAR modes
+disable AVX2 in the runner's private build. `swar` uses portable field
+validation and `swar-bmi2` requires BMI2 support from both SBCL and the CPU.
+An unavailable explicit backend exits with status 2. Omit `--postgres
+../postgres` to run only the Lisp comparisons.
+
+Every third iteration draws from a fixed set of probe cases until it is
+exhausted. These include long misses, false delimiters and matches at
+different offsets within a vector. In each `cover-index.html`, compare
+expression and branch coverage separately for `simd.lisp` (AVX2),
+`simd-swar.lisp` (SWAR) or `field-bits.lisp` (BMI2 field validation).
+Coverage feedback can select different mutations across backends even with
+the same seed.
+
 Patterns and subjects are limited to 384 characters each. Use a seed and an
 iteration limit to repeat a run on the same build. Coverage depends on the
 SBCL version and the code being compiled. Each run uses a temporary ASDF

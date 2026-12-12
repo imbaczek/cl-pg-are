@@ -4,7 +4,7 @@
 (defun fuzz-usage ()
   (format t "Usage: tools/fuzz.sh [--seed N] [--iterations N] [--seconds N]~%~
              ~20T[--postgres PATH] [--output DIR] [--coverage DIR | --coverage-report]~%~
-             ~20T[--replay FILE-OR-DIR]~%~
+             ~20T[--backend auto|swar|swar-bmi2] [--replay FILE-OR-DIR]~%~
              Default seed: 1. Default budget: 1000 iterations if no time budget is supplied.~%~
              Findings directory: fuzz-findings/ relative to the caller's working directory.~%"))
 
@@ -27,20 +27,48 @@
                            (list :iterations (fuzz-integer option argument 0)))
                           ((string= option "--seconds")
                            (list :seconds (fuzz-integer option argument 1)))
+                          ((string= option "--backend") (list :backend argument))
                           ((string= option "--postgres") (list :postgres argument))
                           ((string= option "--output") (list :output argument))
                           ((string= option "--coverage") (list :coverage argument))
                           ((string= option "--replay") (list :replay argument))
                           (t (error "Unknown option ~A." option))))))))
 
+(defun backend-features (backend)
+  (cond ((string= backend "auto") *features*)
+        ((string= backend "swar")
+         (list* :pg-are-force-swar :pg-are-portable-swar *features*))
+        ((string= backend "swar-bmi2") (cons :pg-are-force-swar *features*))
+        (t (error "--backend requires auto, swar or swar-bmi2."))))
+
+(defun check-backend (requested)
+  ;; Check the actual dispatch functions: BMI2 also depends on runtime CPUID.
+  (flet ((installed (variable function)
+           (let ((symbol (find-symbol function :pg-are)))
+             (and symbol (fboundp symbol)
+                  (eq (symbol-value (find-symbol variable :pg-are)) (symbol-function symbol))))))
+    (let ((actual
+            (cond ((installed "*ARE-VECTOR-PROBE*" "ARE-SWAR-PROBE")
+                   (if (installed "*ARE-VECTOR-SCAN-SHORT-FIELDS*" "ARE-BMI2-SCAN-SWAR-FIELDS")
+                       "swar-bmi2" "swar"))
+                  ((installed "*ARE-VECTOR-PROBE*" "ARE-VECTOR-PROBE") "avx2")
+                  (t "scalar"))))
+      (unless (or (string= requested "auto") (string= actual requested))
+        (error "Requested backend ~A unavailable on this SBCL/CPU (selected ~A)." requested actual))
+      (format t "Backend: ~A~%" actual))))
+
 (defun fuzz-main (root scratch arguments)
   (when (member arguments '(("--help") ("-h")) :test #'equal)
     (fuzz-usage)
     (return-from fuzz-main 0))
   (let* ((options (fuzz-options arguments))
+         (backend (getf options :backend "auto"))
          (postgres (getf options :postgres))
          (instrument (or (not (getf options :replay)) (getf options :coverage)))
+         (*features* (let ((features (backend-features backend)))
+                       (if instrument (cons :pg-are-coverage features) features)))
          (directory (merge-pathnames "tools/fuzz/" root)))
+    (remf options :backend)
     (asdf:initialize-output-translations
      `(:output-translations (t ,scratch) :ignore-inherited-configuration))
     (asdf:load-asd (merge-pathnames "pg-are.asd" root))
@@ -48,6 +76,7 @@
     (when instrument (proclaim '(optimize (sb-cover:store-coverage-data 3))))
     (asdf:load-system "pg-are" :verbose nil)
     (proclaim '(optimize (sb-cover:store-coverage-data 0)))
+    (check-backend backend)
     (make-package "PG-ARE-TESTS" :use '("COMMON-LISP"))
     (load (merge-pathnames "postgres-cases.lisp" root))
     (dolist (name '("cases.lisp" "compare.lisp" "fuzz.lisp"))

@@ -82,6 +82,7 @@
 (defun explore (seed iterations seconds output postgres)
   (let* ((*random-state* (sb-ext:seed-random-state seed))
          (seeds (seed-cases))
+         (probes (probe-cases))
          (corpus (make-array 0 :adjustable t :fill-pointer 0))
          (retained (make-hash-table :test 'equal))
          (budget (or iterations (and (not seconds) 1000)))
@@ -92,7 +93,8 @@
     (unwind-protect
          (loop while (and (or (not budget) (< tried budget))
                           (or (not deadline) (< (get-internal-real-time) deadline)))
-               for case = (next-case seeds corpus)
+               for case = (if (and probes (zerop (mod tried 3)))
+                              (pop probes) (next-case seeds corpus))
                do (incf tried)
                   (multiple-value-bind (kind observations) (compare-case case postgres)
                     (let ((points (covered-points)))

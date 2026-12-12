@@ -22,10 +22,12 @@
                                        (nth-value 1 (gethash (find-symbol name sb-x86-64-asm) encoders)))
                                      '("PEXT" "PDEP" "POPCNT")))))
                   (append '((:file "package") (:file "are"))
-                          ;; Scalar BMI2 can validate the result of either mask collector.
-                          (when field-bits-p '((:file "field-bits")))
+                          ;; The fuzz driver can select either SWAR variant in its private build.
+                          (when (and field-bits-p (not (member :pg-are-portable-swar *features*)))
+                            '((:file "field-bits")))
                           (cond
                             ((and (member :x86-64 *features*)
+                                  (not (member :pg-are-force-swar *features*))
                                   (ignore-errors
                                    (require :sb-simd)
                                    (and
