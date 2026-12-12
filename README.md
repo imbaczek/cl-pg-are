@@ -61,6 +61,46 @@ update `SOURCE_COMMIT` and `SOURCE_HASHES` in the importer, then regenerate
 the table and run the suite. Add local regressions to `tests.lisp` so they
 survive regeneration.
 
+### Coverage-guided testing
+
+The optional [fuzz runner](tools/fuzz.sh) uses SBCL's `sb-cover` to guide
+case generation. It starts with bounded PostgreSQL examples and local
+regressions, generates patterns together with candidate subjects, and
+mutates cases that reach new code. Run it separately from benchmarks,
+since instrumentation changes the cost of matching.
+
+```sh
+tools/fuzz.sh --seed 42 --iterations 1000
+tools/fuzz.sh --seed 42 --seconds 60 --postgres ../postgres --coverage fuzz-coverage/
+tools/fuzz.sh --postgres ../postgres --replay fuzz-findings/
+```
+
+The runner checks Boolean matches, capture offsets, captured strings and
+diagnostics across the public APIs, including workspace and slice variants.
+It tests ASCII subjects as both base and wide strings. Dedicated generators
+exercise ambiguous capture splits, delimited fields and matches around
+vector and short-string boundaries.
+
+Patterns and subjects are limited to 384 characters each. Use a seed and an
+iteration limit to repeat a run on the same build. Coverage depends on the
+SBCL version and the code being compiled. Each run uses a temporary ASDF
+cache and an in-memory corpus.
+
+The runner exits with status 0 on agreement, 1 on a discrepancy or 2 on
+setup or usage errors. It stops at the first discrepancy and saves a reduced
+case in `fuzz-findings/` (override with `--output DIR`). Replay one `.sexp`
+file or a directory with the same reference settings. Once confirmed, add
+the reduced example to `tests.lisp`. Use `--coverage-report` to write HTML
+to `fuzz-coverage/`, or `--coverage DIR` to choose another location.
+
+For an independent reference, pass `--postgres ../postgres` with a configured
+pg-lisp PostgreSQL checkout. The [adapter](tools/fuzz/reference.c) uses
+`src/lisp/port/regex-support.c` from that checkout and builds the PostgreSQL
+regex engine locally with `CC` (default `cc`). A stock PostgreSQL checkout
+lacks that support file. For an out-of-tree build, set `PG_INCLUDE_DIR`
+to the build's `src/include` directory containing the generated headers.
+No database server is needed.
+
 ## Usage
 
 `pg-are` exposes two matching interfaces: a low-level pattern/workspace API for
