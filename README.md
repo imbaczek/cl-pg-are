@@ -24,29 +24,50 @@ Run the following from the repository root. If your Lisp ships without ASDF
 (asdf:load-system "pg-are")
 ```
 
-In that REPL, run `(asdf:test-system "pg-are")`. To run the full suite with
-SBCL from the repository root, use the following shell command.
+Run `(asdf:test-system "pg-are")` in the same REPL to run the full suite.
+The separate `pg-are/tests` system includes PostgreSQL regression cases and
+reduced Rebar workloads. Loading `pg-are` alone leaves the tests and fixtures
+unloaded.
+
+### Running the suite from a shell
+
+From the repository root, set these two shell variables once.
+
+```sh
+load_asd='(asdf:load-asd (merge-pathnames "pg-are.asd" (uiop:getcwd)))'
+run_tests='(asdf:test-system "pg-are")'
+```
+
+Then run the command for your implementation in the same shell.
 
 ```sh
 sbcl --no-userinit --no-sysinit --non-interactive \
   --eval '(require :asdf)' \
   --eval '(declaim (sb-ext:muffle-conditions sb-ext:compiler-note))' \
-  --eval '(asdf:load-asd (merge-pathnames "pg-are.asd" (uiop:getcwd)))' \
-  --eval '(asdf:test-system "pg-are")'
+  --eval "$load_asd" --eval "$run_tests"
+
+ccl -n -b -e '(require :asdf)' -e "$load_asd" -e "$run_tests" -e '(quit)'
+
+ecl -norc -eval '(require :asdf)' -eval "$load_asd" -eval "$run_tests" -eval '(quit)'
+
+abcl --noinit --batch --eval '(require :asdf)' --eval "$load_asd" --eval "$run_tests"
+
+clisp -q -norc -i "$HOME/.local/share/clisp/asdf.lisp" -x "$load_asd" -x "$run_tests"
 ```
 
-On a fresh build, SBCL can emit optimization notes such as “Type assertion
-too complex to check efficiently.” The `muffle-conditions` line hides those
-notes for this invocation while leaving warnings, errors, and test failures
-visible. Remove that line to see the optimization diagnostics.
+- **SBCL** hides compiler optimization notes for this invocation. Remove
+  the `muffle-conditions` line to see them.
+- **ABCL** 1.9.2 passed on OpenJDK 21 with the JVM option
+  `--add-opens=java.base/java.lang=ALL-UNNAMED`. Ubuntu 24.04's ABCL 1.9.0
+  failed to create threads on this JDK.
+- **CLISP** loads ASDF explicitly. Adjust the `-i` path to your copy of
+  `asdf.lisp`. CLISP may warn that ASDF is adding a method to the already
+  called generic function `PERFORM` when it registers the test system.
 
-The separate `pg-are/tests` system includes PostgreSQL regression cases and
-reduced Rebar workloads. Loading `pg-are` alone leaves the test code and
-fixtures unloaded. The suite checks how matching time scales with subject
-length on all five implementations. The absolute time limit applies to SBCL.
-
-For ABCL on Java 21, use ABCL 1.9.2. Ubuntu 24.04's ABCL 1.9.0 fails to
-create threads on this JDK.
+The suite checks how matching time scales with subject length on all five
+implementations. The 250 ms limit for the 64,000-character case applies
+only to SBCL. The shared-scanner concurrency test runs on threaded SBCL,
+CCL, threaded ECL, and ABCL.
 
 ### Refreshing PostgreSQL cases
 
