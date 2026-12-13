@@ -781,7 +781,8 @@
     (dolist (pattern '(".*000(?:aa|bb){35}" "(?p).*000(?:aa|bb){35}" "(?p)(?:aa|bb){35}000.*"))
       (let* ((small (measure-ms pattern 32000))
              (large (measure-ms pattern 64000)))
-        ;; Linear work doubles (~2x); quadratic would ~4x and take >1000ms at 64k.
+        ;; The absolute time budget is calibrated for SBCL. Check scaling everywhere.
+        #+sbcl
         (assert (< large 250.0d0))
         (when (> small 10.0d0)
           (assert (< large (* 3.2d0 small))))))))
@@ -926,8 +927,15 @@
     (assert (equalp '(0 40 #(0 39) #(39 40))
                     (multiple-value-list (scan (create-scanner "^([a-z]{1,40})([a-z])$") a40))))))
 
+#+(or sb-thread ccl (and ecl threads) abcl)
+(defun start-scan-thread (function)
+  #+sb-thread (sb-thread:make-thread function)
+  #+ccl (ccl:process-run-function "pg-are test" function)
+  #+(and ecl threads) (mp:process-run-function "pg-are test" function)
+  #+abcl (threads:make-thread function))
+
 (defun test-branch-dfa-concurrency ()
-  #+sb-thread
+  #+(or sb-thread ccl (and ecl threads) abcl)
   (let* ((scanner (create-scanner "((?:a?){70}x)|((?:b?){70}y)"))
          (s1 (concatenate 'string (make-string 40 :initial-element #\a) "x"))
          (s2 (concatenate 'string "zzz" (make-string 40 :initial-element #\b) "y"))
@@ -935,7 +943,7 @@
          (s4 (make-string 100 :initial-element #\c))
          (threads
            (loop for i below 6
-                 collect (sb-thread:make-thread
+                 collect (start-scan-thread
                           (lambda ()
                             (dotimes (trial 200)
                               (assert (equalp '(0 41 #(0 nil) #(41 nil))
@@ -946,7 +954,11 @@
                                               (multiple-value-list (scan scanner s3))))
                               (assert (null (scan scanner s4))))
                             t)))))
-    (assert (every #'sb-thread:join-thread threads))))
+    (assert (every #+sb-thread #'sb-thread:join-thread
+                   #+ccl #'ccl:join-process
+                   #+(and ecl threads) #'mp:process-join
+                   #+abcl #'threads:thread-join
+                   threads))))
 
 (defun test-wide-req-window-non-word-boundary ()
   (let* ((pattern "\\Y\\d*REQ(?:a?){70}b\\Y")
@@ -1236,6 +1248,12 @@
         (assert (equal expected-span (multiple-value-list (match-span compiled text))))))))
 
 (defun run-tests ()
+  (assert (zerop (pg-are::are-lookaround-list-frontier-size nil)))
+  ;; Without a lock, an uninitialized cache must stay private to each call.
+  (let ((cell nil))
+    (assert (eq :first (pg-are::%ensure-cached cell nil :first)))
+    (assert (eq :second (pg-are::%ensure-cached cell nil :second)))
+    (assert (null cell)))
   (test-direct-vm-alternation-greediness)
   (test-direct-vm-capture-width-order)
   (test-capture-dissection-boundaries)

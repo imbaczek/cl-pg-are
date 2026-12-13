@@ -1,16 +1,22 @@
 # cl-pg-are
 
-`pg-are` is a fast, standalone SBCL library implementing PostgreSQL Advanced Regular
-Expressions (ARE) with C-collation character semantics. It depends only on SBCL
-and ASDF.
+`pg-are` is a fast, standalone Common Lisp library implementing PostgreSQL
+Advanced Regular Expressions (ARE) with C-collation character semantics.
+The library and test suite use ASDF and require no third-party Lisp libraries.
+
+The portable matcher uses scalar scans. SBCL can also use SWAR or AVX2
+acceleration on supported platforms. The test suite has passed on Linux
+x86-64 with SBCL 2.6.11.47, Clozure CL (CCL) 1.14, ECL 21.2.1, ABCL 1.9.2
+on OpenJDK 21, and GNU CLISP 2.49.93+.
 
 **AI usage disclosure.** This project was built primarily by GPT 6.2 Sol,
 with a substantial contribution from Gemini 4 Neon.
 
 ## Loading and testing
 
-Add this directory to ASDF's source registry or run the following from the
-repository root.
+Run the following from the repository root. If your Lisp ships without ASDF
+(as with Ubuntu's CLISP), replace `(require :asdf)` with
+`(load "/path/to/asdf.lisp")`.
 
 ```lisp
 (require :asdf)
@@ -18,8 +24,8 @@ repository root.
 (asdf:load-system "pg-are")
 ```
 
-In that REPL, run `(asdf:test-system "pg-are")`. From a shell in the
-repository root, run the full suite with:
+In that REPL, run `(asdf:test-system "pg-are")`. To run the full suite with
+SBCL from the repository root, use the following shell command.
 
 ```sh
 sbcl --no-userinit --no-sysinit --non-interactive \
@@ -36,7 +42,11 @@ visible. Remove that line to see the optimization diagnostics.
 
 The separate `pg-are/tests` system includes PostgreSQL regression cases and
 reduced Rebar workloads. Loading `pg-are` alone leaves the test code and
-fixtures unloaded. Running the tests requires only SBCL and ASDF.
+fixtures unloaded. The suite checks how matching time scales with subject
+length on all five implementations. The absolute time limit applies to SBCL.
+
+For ABCL on Java 21, use ABCL 1.9.2. Ubuntu 24.04's ABCL 1.9.0 fails to
+create threads on this JDK.
 
 ### Refreshing PostgreSQL cases
 
@@ -128,7 +138,7 @@ No database server is needed.
 ## Usage
 
 `pg-are` exposes two matching interfaces: a low-level pattern/workspace API for
-zero-allocation matching and backreferences, and a CL-PPCRE-style scanner API
+workspace reuse and backreferences, and a CL-PPCRE-style scanner API
 for multi-group extraction.
 
 ### Pattern matching (`compile-pattern`, `match-p`, `match-span`)
@@ -151,9 +161,9 @@ for multi-group extraction.
 - Compiled patterns are immutable and safe to share across threads. A
   `workspace` (sized in characters) is bound to one compiled pattern and one
   active match at a time; supply separate workspaces for concurrent or nested
-  matches. Warm matches on simple strings with a supplied workspace avoid heap
-  allocation, though some backreference patterns may grow repeat scratch and
-  non-simple strings may require a copy.
+  matches. On SBCL, warm matches on simple strings with a supplied workspace
+  avoid heap allocation, though some backreference patterns may grow repeat
+  scratch and non-simple strings may require a copy.
 
 ### CL-PPCRE-style scanning (`create-scanner`, `scan`, `scan-into`)
 
@@ -163,11 +173,15 @@ for multi-group extraction.
 ;; => 3, 8, #(3 6), #(5 8)
 ```
 
-`create-scanner` compiles a pattern string into a reusable scanner. `scan`
-returns the whole-match start and end plus vectors of capture starts and ends
-(`nil` for unmatched groups); `scan-to-strings` returns the matched substring
-and a vector of captured substrings. Both accept `:start` and `:end` to match
-within a half-open slice (treated as the full subject for anchors and
+`create-scanner` compiles a pattern string into a reusable scanner. SBCL,
+CCL, threaded ECL, and ABCL synchronize access to shared scanner caches.
+On implementations without a lock adapter, including CLISP, scans build
+lazy data privately and use the NFA instead of the shared branch DFA.
+
+`scan` returns the whole-match start and end plus vectors of capture starts
+and ends (`nil` for unmatched groups). `scan-to-strings` returns the matched
+substring and a vector of captured substrings. Both accept `:start` and `:end`
+to match within a half-open slice (treated as the full subject for anchors and
 assertions, with returned offsets relative to the original string).
 
 To avoid allocating capture vectors on every hit, use `create-scanner-into` and
@@ -185,8 +199,8 @@ On a hit, `scan-into` returns the whole-match start, end, and capture count,
 writing absolute character offsets into `starts` and `ends` (`nil` for
 unmatched groups) while leaving entries beyond the capture count untouched. A
 miss returns `nil` without modifying either vector. Supported fixed-field scans
-write directly into the supplied buffers with zero allocation; other patterns
-fall back to the regular scanner and copy captures.
+write directly into the supplied buffers with zero allocation on SBCL.
+Other patterns fall back to the regular scanner and copy captures.
 
 The scanner interface covers a regular subset of PostgreSQL ARE using
 PostgreSQL match selection, and accepts CL-PPCRE mode keywords for case

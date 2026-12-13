@@ -7,22 +7,27 @@
 (defstruct (are-backref-workspace
             (:constructor make-are-backref-workspace
                 (&optional (frontier-size 0) (endpoint-size 0) (capture-size +are-capture-slots+)
-                   (repeat-size 512) (repeat-retain-limit 0))))
+                   (repeat-size 512) (repeat-retain-limit 0)
+                 &aux (starts (make-array capture-size :element-type 'fixnum))
+                      (ends (make-array capture-size :element-type 'fixnum))
+                      (frontier (make-array frontier-size :element-type 'fixnum))
+                      (endpoints (make-array endpoint-size :element-type 'bit))
+                      (repeat-stack (make-array repeat-size :element-type 'fixnum)))))
   "Reusable scratch for one active compiled match."
-  (starts (make-array capture-size :element-type 'fixnum) :type (simple-array fixnum (*)))
-  (ends (make-array capture-size :element-type 'fixnum) :type (simple-array fixnum (*)))
+  (starts (make-array 0 :element-type 'fixnum) :type (simple-array fixnum (*)))
+  (ends (make-array 0 :element-type 'fixnum) :type (simple-array fixnum (*)))
   (split-starts (make-array +are-nfa-states+ :element-type 'fixnum)
    :type (simple-array fixnum (*)) :read-only t)
   (split-ends (make-array +are-nfa-states+ :element-type 'fixnum)
    :type (simple-array fixnum (*)) :read-only t)
-  (frontier (make-array frontier-size :element-type 'fixnum)
+  (frontier (make-array 0 :element-type 'fixnum)
    :type (simple-array fixnum (*)))
-  (endpoints (make-array endpoint-size :element-type 'bit) :type simple-bit-vector)
+  (endpoints #* :type simple-bit-vector)
   ;; Both sizes count fixnum slots. A zero retain limit leaves all extra
   ;; capacity under temporary ownership.
-  (repeat-stack (make-array repeat-size :element-type 'fixnum)
+  (repeat-stack (make-array 0 :element-type 'fixnum)
    :type (simple-array fixnum (*)))
-  (repeat-retain-limit repeat-retain-limit :type fixnum :read-only t)
+  (repeat-retain-limit 0 :type fixnum :read-only t)
   (budget (make-array 1 :element-type 'fixnum) :type (simple-array fixnum (1)) :read-only t))
 
 (defstruct are-backref-unit-reference
@@ -638,8 +643,7 @@ The second value is true when the rewrite removes every reference."
                      (unless (char= (char text source) (char text target))
                        (return-from are-backref-identical-p nil))
                      (loop for done of-type fixnum = 1 then (+ done chunk)
-                           while (< done width)
-                           for remaining of-type fixnum = (aref budget 0)
+                           for remaining of-type fixnum = (if (< done width) (aref budget 0) (loop-finish))
                            for chunk of-type fixnum = (min 4096 (- width done) (1+ remaining))
                            for start1 of-type fixnum = (+ source done)
                            for start2 of-type fixnum = (+ target done)
@@ -654,14 +658,12 @@ The second value is true when the rewrite removes every reference."
                                 (funcall poll))
                               (when diff (return nil))
                            finally (return t)))))
-        (etypecase text
-          (simple-base-string (scan))
-          ((simple-array character (*)) (scan))))
+        (%with-string-layout text
+          (scan)))
       (macrolet ((scan ()
                    '(let ((work (aref budget 0)))
                      (declare (type fixnum work))
-                     (loop repeat width
-                           for left of-type fixnum from source
+                     (loop for left of-type fixnum from source below (+ source width)
                            for right of-type fixnum from target
                            for a = (char text left)
                            for b = (char text right)
@@ -677,9 +679,8 @@ The second value is true when the rewrite removes every reference."
                                 (return nil)
                            finally (setf (aref budget 0) work)
                                    (return t)))))
-        (etypecase text
-          (simple-base-string (scan))
-          ((simple-array character (*)) (scan))))))
+        (%with-string-layout text
+          (scan)))))
 
 (declaim (inline are-backref-scan-narrow))
 (defun are-backref-scan-narrow (program text start budget poll visit &optional (limit (length text)) (first-end start))
@@ -714,9 +715,8 @@ The second value is true when the rewrite removes every reference."
                                (are-nfa-step live
                                              (char-code (if fold (are-fold-c character) character))
                                              atoms next classes fold)))))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (declaim (inline are-backref-region-matches-p))
 (defun are-backref-region-matches-p (region text start end budget poll)
@@ -1309,9 +1309,8 @@ The second value is true when the rewrite removes every reference."
                    do (when span (setf (aref span 0) index (aref span 1) (1+ index)))
                    (return (values t t))
                    finally (return (values nil t)))))
-      (etypecase text
-        (simple-base-string (scan))
-        ((simple-array character (*)) (scan))))))
+      (%with-string-layout text
+        (scan)))))
 
 (declaim (inline are-backref-delimited-copy-p))
 (defun are-backref-delimited-copy-p (text start width poll)

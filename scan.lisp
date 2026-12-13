@@ -454,14 +454,14 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
                                         (tail-matches-p pos t))
                                 return t)
                         (loop with pos of-type fixnum = start
-                              while (< pos search-end)
+                              for nil = (unless (< pos search-end) (loop-finish))
                               for hit = (if (and probe (>= (- search-end pos) 64))
                                             (funcall (the function probe) text pos search-end code)
                                             (position first text :start pos :end search-end))
                               while hit
                               when (tail-matches-p hit) return t
                                 do (setf pos (1+ (the fixnum hit)))))))
-        (etypecase text
+        (%string-layout-case text
           (simple-base-string
            #+(and little-endian 64-bit sb-unicode)
            (when (and (not fold-first) (< code 128))
@@ -498,7 +498,7 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
                    (type fixnum d))
           (macrolet ((loop-pair ()
                        `(loop with pos of-type fixnum = start
-                              while (< pos search-end)
+                              for nil = (unless (< pos search-end) (loop-finish))
                               for hit = (if (and probe (>= (- search-end pos) 64))
                                             (funcall (the function probe) text pos search-end c0-code)
                                             (position char0 text :start pos :end search-end))
@@ -506,9 +506,8 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
                               do (when (char= (char text (the fixnum (+ (the fixnum hit) d))) c1)
                                    (return t))
                                  (setf pos (1+ (the fixnum hit))))))
-            (etypecase text
-              (simple-base-string (loop-pair))
-              ((simple-array character (*)) (loop-pair))))))))
+            (%with-string-layout text
+              (loop-pair)))))))
 
 (defun make-scan-function (whole captures source &optional (min-width 0) req-lit req-lit-fold
                                                    req-char0 req-delta req-char1
@@ -554,18 +553,9 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
                         (when (extract whole subject)
                           (values (+ start (aref span 0)) (+ start (aref span 1)))))
                   (when match-start
-                    (let ((cell captures-cell))
-                      (%memory-barrier :read)
-                      (unless cell
-                        (%with-lock (captures-lock)
-                          (setf cell captures-cell)
-                          (unless cell
-                            (let* ((built (funcall lazy-captures-fn))
-                                   (safe (scan-captures-slice-safe-p built))
-                                   (pub (cons built safe)))
-                              (%memory-barrier :write)
-                              (setf captures-cell pub
-                                    cell pub)))))
+                    (let ((cell (%ensure-cached captures-cell captures-lock
+                                  (let ((built (funcall lazy-captures-fn)))
+                                    (cons built (scan-captures-slice-safe-p built))))))
                       ;; Delay a copy until a hit when whole matching was bounded
                       ;; directly but capture extraction needs slice-local context.
                       ;; OFFSET translates positions from that copy back to TEXT.
@@ -623,8 +613,7 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
          (seen (make-array size :element-type 'bit :initial-element 0))
          (stack (copy-list seeds))
          (out nil))
-    (loop while stack
-          for id of-type fixnum = (pop stack)
+    (loop for id of-type fixnum = (if stack (pop stack) (loop-finish))
           when (zerop (sbit seen id))
             do (setf (sbit seen id) 1)
                (if (< id k)
@@ -747,7 +736,9 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
                         for c of-type (unsigned-byte 32) = (char-code (char text pos))
                         do (when (>= c 128)
                              (return-from branch-dfa-match-at (values nil -1 nil)))
-                           (let ((nxt (aref trans (the fixnum (+ (the fixnum (ash state 7)) c)))))
+                           ;; Without SBCL barriers, read even cached transitions under the lock.
+                           (let ((nxt #+sbcl (aref trans (the fixnum (+ (the fixnum (ash state 7)) c)))
+                                      #-sbcl 1))
                              (declare (type fixnum nxt))
                              (when (= nxt 1)
                                (setf nxt (branch-dfa-step dfa state c))
@@ -761,9 +752,8 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
                                (when (>= w 0)
                                  (setf best-end (the fixnum (1+ pos))
                                        best-win w)))))))
-      (etypecase text
-        (simple-base-string (run))
-        ((simple-array character (*)) (run))))
+      (%with-string-layout text
+        (run)))
     (values (when (>= best-end 0) best-end) best-win t)))
 
 (defun make-branch-capture-scanner (whole branches)
@@ -787,7 +777,7 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
                (last nil)
                (win -1))
           (declare (type fixnum offset s-start s-end win))
-          (when dfa
+          (when (and dfa (branch-lazy-dfa-lock dfa))
             (loop for pos of-type fixnum from s-start to s-end
                   do (multiple-value-bind (mend w ok) (branch-dfa-match-at dfa subject pos s-end)
                        (unless ok (return))
@@ -998,7 +988,7 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
                                (when (<= 97 fc 122)
                                  (mark-byte lo hi fc bit)
                                  (mark-byte lo hi (- fc 32) bit)))))))
-                (loop for (begin . end) in ranges
+                (loop for (begin) in ranges
                       for branch from 0
                       for bit = (ash 1 (logand branch 7))
                       do (mark-char lo0 hi0 (char source begin) bit)
@@ -1140,8 +1130,7 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
                                               ;; Find the end of this contiguous in-range run.
                                               (let ((run-end (+ p min-len)))
                                                 (declare (type fixnum run-end))
-                                                (loop while (< run-end end)
-                                                      for ch = (char text run-end)
+                                                (loop for ch = (if (< run-end end) (char text run-end) (loop-finish))
                                                       for c of-type (unsigned-byte 32) =
                                                                                        (char-code (if range-fold-p (are-fold-c ch) ch))
                                                       while (<= lo c hi)
@@ -1161,7 +1150,7 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
                           (t
                            (loop for position of-type fixnum from start to last-start
                                  do (try-at position))))))))
-        (etypecase text
+        (%string-layout-case text
           (simple-base-string (scan #.(not (subtypep 'character 'base-char))))
           ((simple-array character (*)) (scan nil)))))))
 
@@ -1189,7 +1178,8 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
       (check-type text string)
       (unless (<= 0 start end (length text))
         (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
-      (locally (declare (type fixnum start end))
+      (let ((start start) (end end))
+        (declare (type fixnum start end))
         (let* ((simple (simple-string-p text))
                (subject (if simple text (scan-subject text start end)))
                (offset (if simple 0 start)))
@@ -1384,8 +1374,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
   ;; Fixed-width nodes and runs bounded by a disjoint successor before any
   ;; choice determine their endpoints from the input.
   (loop with variable-width = nil
-        for tail on nodes until (eq tail end)
-        for child = (first tail)
+        for tail on nodes for child = (if (eq tail end) (loop-finish) (first tail))
         always (or (are-nfa-fixed-width child)
                    (and (not variable-width)
                         (or (and (not (eq (rest tail) end))
@@ -1548,8 +1537,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
              (emit-seq (nodes outer-delim &optional anchored-tail)
                (let ((flat (flatten-seq nodes)))
                  (loop with tail = flat
-                       while tail
-                       for n = (first tail)
+                       for n = (if tail (first tail) (loop-finish))
                        for rest-tail = (rest tail)
                        for delim = (if rest-tail
                                        (next-delim rest-tail)
@@ -1884,8 +1872,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                          (let ((p pos))
                            (declare (type fixnum p))
                            (if (= a3 1)
-                               (loop while (< p end)
-                                     for c of-type (unsigned-byte 32) = (char-code (char text p))
+                               (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
                                      while (and (/= c a1) (/= c 10))
                                      do (incf p))
                                (loop while (< p end)
@@ -1909,8 +1896,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                                (ex-nl (ash a3 -1)))
                            (declare (type fixnum p min-c ex-nl))
                            (if (= ex-nl 1)
-                               (loop while (< p end)
-                                     for c of-type (unsigned-byte 32) = (char-code (char text p))
+                               (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
                                      while (and (/= c a2) (/= c 10))
                                      do (incf p))
                                (loop while (< p end)
@@ -1955,9 +1941,8 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                         (#.+vm-jump+
                          (setf pc a1))
                         (otherwise (return-from run-direct-vm-det (values nil nil nil))))))))
-      (etypecase text
-        (simple-base-string (run-loop))
-        ((simple-array character (*)) (run-loop))))))
+      (%with-string-layout text
+        (run-loop)))))
 
 (defun run-direct-vm (vm text start end)
   "Execute VM on TEXT[START, END). Returns (VALUES T STARTS ENDS MATCH-END) on match,
@@ -2059,8 +2044,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                                (declare (type fixnum p))
                                (cond
                                  ((= a3 1)
-                                  (loop while (< p end)
-                                        for c of-type (unsigned-byte 32) = (char-code (char text p))
+                                  (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
                                         while (and (/= c a1) (/= c 10))
                                         do (incf p)))
                                  #+(and little-endian 64-bit sb-unicode)
@@ -2095,8 +2079,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                                    (ex-nl (ash a3 -1)))
                                (declare (type fixnum p min-c ex-nl))
                                (if (= ex-nl 1)
-                                   (loop while (< p end)
-                                         for c of-type (unsigned-byte 32) = (char-code (char text p))
+                                   (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
                                          while (and (/= c a2) (/= c 10))
                                          do (incf p))
                                    (loop while (< p end)
@@ -2143,8 +2126,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                             (#.+vm-lazy-until-char+
                              (let ((p pos) (found -1))
                                (declare (type fixnum p found))
-                               (loop while (< p end)
-                                     for c of-type (unsigned-byte 32) = (char-code (char text p))
+                               (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
                                      do (when (= c a2) (setf found p) (return))
                                         (unless (are-fixed-atom-p a1 c) (return))
                                         (incf p))
@@ -2176,7 +2158,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                                     (if hit (setf found hit) (setf from tail))))
                                  ((and (= a1 +are-dot+) char-probe
                                        (>= (- lim pos) 16))
-                                  (loop while (< from lim)
+                                  (loop for nil = (unless (< from lim) (loop-finish))
                                         for hit = (funcall (the function char-probe) text from lim a2)
                                         while hit
                                         do (when (= (char-code (char text (the fixnum (1+ (the fixnum hit))))) a3)
@@ -2236,9 +2218,8 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                             (#.+vm-jump+
                              (setf pc a1))
                             (otherwise (fail)))))))))
-      (etypecase text
-        (simple-base-string (run-loop))
-        ((simple-array character (*)) (run-loop))))))
+      (%with-string-layout text
+        (run-loop)))))
 
 (defun compile-captured-fields (nodes)
   ;; This plan covers whole strings of 6 to 32 captured fields separated by
@@ -2402,15 +2383,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
   (let ((scanner nil)
         (lock (%make-lock "pg-are-scan-fallback")))
     (lambda (text start end)
-      (let ((ready scanner))
-        (%memory-barrier :read)
-        (unless ready
-          (%with-lock (lock)
-            (setf ready scanner)
-            (unless ready
-              (setf ready (funcall build))
-              (%memory-barrier :write)
-              (setf scanner ready))))
+      (let ((ready (%ensure-cached scanner lock (funcall build))))
         (funcall ready text start end)))))
 
 (defun make-anchored-vm-scanner (vm start-probe tree count source)
@@ -2435,7 +2408,8 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
       (check-type text string)
       (unless (<= 0 start end (length text))
         (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
-      (locally (declare (type fixnum start end))
+      (let ((start start) (end end))
+        (declare (type fixnum start end))
         (when (>= (- end start) min-width)
           (let* ((simple (simple-string-p text))
                  (subject (if simple text (scan-subject text start end)))
@@ -2604,15 +2578,14 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
                                        (p (the fixnum (+ hit min-len))))
                                    (declare (type fixnum limit p))
                                    (macrolet ((ext-loop ()
-                                                `(loop while (< p limit)
+                                                `(loop for nil = (unless (< p limit) (loop-finish))
                                                        for c of-type (unsigned-byte 32) =
                                                                                         (let ((cc (char-code (char subject p))))
                                                                                           (if fold-p (logior cc 32) cc))
                                                        while (<= rlo c rhi)
                                                        do (incf p))))
-                                     (etypecase subject
-                                       (simple-base-string (ext-loop))
-                                       ((simple-array character (*)) (ext-loop))))
+                                     (%with-string-layout subject
+                                       (ext-loop)))
                                    (values (the fixnum (+ offset hit)) (the fixnum (+ offset p)) #() #()))))
                           (if (and probe (>= (- s-end s-start) 32))
                               (multiple-value-bind (hit rest run)
@@ -2622,7 +2595,7 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
                                     (let ((cur-run (the fixnum run))
                                           (p (the fixnum rest)))
                                       (declare (type fixnum cur-run p))
-                                      (loop while (< p s-end)
+                                      (loop for nil = (unless (< p s-end) (loop-finish))
                                             for c of-type (unsigned-byte 32) =
                                                                              (let ((cc (char-code (char subject p))))
                                                                                (if fold-p (logior cc 32) cc))
@@ -2711,17 +2684,17 @@ such as (?:[A-Z][a-z]+\\s*){10,100}, and return an AVX2-prefiltered linear-time 
                                                                      (let ((cur p)
                                                                            (reps 0))
                                                                        (declare (type fixnum cur reps))
-                                                                       (loop while (and (< reps max-reps) (< (1+ cur) s-end))
+                                                                       (loop for nil = (unless (and (< reps max-reps) (< (1+ cur) s-end)) (loop-finish))
                                                                              for a of-type (unsigned-byte 32) = (char-code (char subject cur))
-                                                                             while (<= r0-lo a r0-hi)
+                                                                             for nil = (unless (<= r0-lo a r0-hi) (loop-finish))
                                                                              for b of-type (unsigned-byte 32) = (char-code (char subject (the fixnum (1+ cur))))
                                                                              while (<= r1-lo b r1-hi)
                                                                              do (incf cur 2)
-                                                                                (loop while (< cur s-end)
+                                                                                (loop for nil = (unless (< cur s-end) (loop-finish))
                                                                                       for ch of-type (unsigned-byte 32) = (char-code (char subject cur))
                                                                                       while (<= r1-lo ch r1-hi)
                                                                                       do (incf cur))
-                                                                                (loop while (< cur s-end)
+                                                                                (loop for nil = (unless (< cur s-end) (loop-finish))
                                                                                       for ch of-type (unsigned-byte 32) = (char-code (char subject cur))
                                                                                       while (are-fixed-atom-p atom2 ch)
                                                                                       do (incf cur))
@@ -2730,9 +2703,8 @@ such as (?:[A-Z][a-z]+\\s*){10,100}, and return an AVX2-prefiltered linear-time 
                                                                            (return (values (the fixnum (+ offset p)) (the fixnum (+ offset cur)) #() #()))
                                                                            (setf pos (max (1+ p) cur))))
                                                                      (setf pos (1+ p))))))))))
-                                    (etypecase subject
-                                      (simple-base-string (run-scan))
-                                      ((simple-array character (*)) (run-scan)))))))))))))))))))))
+                                    (%with-string-layout subject
+                                      (run-scan))))))))))))))))))))
 
 (defun compile-scanner (regex into-p &key case-insensitive-mode multi-line-mode single-line-mode
                                        extended-mode destructive)
