@@ -129,6 +129,10 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 (defvar *are-vector-probe-range-lit* nil
   "The optional AVX2 range+literal pair scanner, installed only on a CPU that supports it.")
 
+(defvar *are-vector-probe-req-pair-range* nil
+  "Optional SIMD probe for CODE at i with TEXT[i-1] in {P0, P1} and TEXT[i+1] in [NLO, NHI].")
+(declaim (type (or null function) *are-vector-probe-req-pair-range*))
+
 (defvar *are-vector-probe-chars8* nil
   "Optional AVX2 probe for up to 8 codepoints (base and wide strings, optional ASCII fold).")
 

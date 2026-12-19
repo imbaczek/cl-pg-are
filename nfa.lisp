@@ -573,7 +573,12 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (prev-lo 0 :type (unsigned-byte 64) :read-only t)
   (prev-hi 0 :type (unsigned-byte 64) :read-only t)
   (next-lo 0 :type (unsigned-byte 64) :read-only t)
-  (next-hi 0 :type (unsigned-byte 64) :read-only t))
+  (next-hi 0 :type (unsigned-byte 64) :read-only t)
+  (pair-range-p nil :type boolean :read-only t)
+  (prev0 0 :type (unsigned-byte 8) :read-only t)
+  (prev1 0 :type (unsigned-byte 8) :read-only t)
+  (next-low 0 :type (unsigned-byte 8) :read-only t)
+  (next-high 0 :type (unsigned-byte 8) :read-only t))
 
 (defstruct are-nfa
   (initial 0 :type fixnum :read-only t)
@@ -1890,13 +1895,39 @@ possible edge character is strictly ASCII (< 128)."
                   (multiple-value-bind (next-lo next-hi next-ok)
                       (when (plusp min-suffix)
                         (are-tree-edge-ascii-mask suffix nil))
-                    (make-are-required-byte
-                     :code code :broadcast broadcast
-                     :min-prefix min-prefix
-                     :max-prefix (and (typep max-prefix 'fixnum) max-prefix)
-                     :min-suffix min-suffix
-                     :prev-lo (if prev-ok prev-lo 0) :prev-hi (if prev-ok prev-hi 0)
-                     :next-lo (if next-ok next-lo 0) :next-hi (if next-ok next-hi 0)))))))))))
+                    (let* ((plo (if prev-ok prev-lo 0))
+                           (phi (if prev-ok prev-hi 0))
+                           (nlo (if next-ok next-lo 0))
+                           (nhi (if next-ok next-hi 0))
+                           (pcount (+ (logcount plo) (logcount phi)))
+                           (ncount (+ (logcount nlo) (logcount nhi)))
+                           (p0 0) (p1 0) (rlo 0) (rhi 0)
+                           (pair-range-p nil))
+                      (when (and (plusp min-prefix) (plusp min-suffix)
+                                 (<= 1 pcount 2) (plusp ncount))
+                        (let ((found 0))
+                          (loop for bit below 128
+                                when (if (< bit 64) (logbitp bit plo) (logbitp (- bit 64) phi))
+                                  do (if (zerop found)
+                                         (setf p0 bit p1 bit found 1)
+                                         (setf p1 bit found 2))))
+                        (let ((lo-bit nil) (hi-bit nil))
+                          (loop for bit below 128
+                                when (if (< bit 64) (logbitp bit nlo) (logbitp (- bit 64) nhi))
+                                  do (unless lo-bit (setf lo-bit bit))
+                                     (setf hi-bit bit))
+                          (when (and lo-bit (= ncount (1+ (- hi-bit lo-bit))))
+                            (setf rlo lo-bit rhi hi-bit pair-range-p t))))
+                      (make-are-required-byte
+                       :code code :broadcast broadcast
+                       :min-prefix min-prefix
+                       :max-prefix (and (typep max-prefix 'fixnum) max-prefix)
+                       :min-suffix min-suffix
+                       :prev-lo plo :prev-hi phi
+                       :next-lo nlo :next-hi nhi
+                       :pair-range-p pair-range-p
+                       :prev0 p0 :prev1 p1
+                       :next-low rlo :next-high rhi)))))))))))
 
 (defun are-nfa-build-steps (node &optional fold)
   "Return the exact number of build steps ARE-BUILD-NFA takes on NODE,
@@ -4202,42 +4233,55 @@ A right-hand state retains only the best split reaching it at the current offset
            (type fixnum length) (optimize (speed 3) (safety 0)))
   (let* ((from (are-required-byte-min-prefix required))
          (to (- length (are-required-byte-min-suffix required)))
-         (max-prefix (are-required-byte-max-prefix required))
-         (prev-lo (are-required-byte-prev-lo required))
-         (prev-hi (are-required-byte-prev-hi required))
-         (next-lo (are-required-byte-next-lo required))
-         (next-hi (are-required-byte-next-hi required))
-         (has-prev (plusp (logior prev-lo prev-hi)))
-         (has-next (plusp (logior next-lo next-hi))))
+         (max-prefix (are-required-byte-max-prefix required)))
     (declare (type fixnum from to))
     (when (< from to)
-      (flet ((accept-hit-p (hit)
-               (declare (type fixnum hit))
-               (and (or (not has-prev)
-                        (are-ascii-mask-member-p (char-code (char text (1- hit)))
-                                                 prev-lo prev-hi))
-                    (or (not has-next)
-                        (are-ascii-mask-member-p (char-code (char text (1+ hit)))
-                                                 next-lo next-hi)))))
-        (declare (inline accept-hit-p))
-        (let ((hit
-                (block find-hit
-                  #+(and little-endian 64-bit sb-unicode)
-                  (when (>= (- to from) 8)
-                    (let ((any-hit (and (not has-prev) (not has-next) (not max-prefix))))
-                      (do-swar-byte-masks
-                          (base mask text from to (are-required-byte-broadcast required) :ascii t)
-                        (when any-hit (return-from are-required-byte-start 0))
-                        (do-swar-mask-hits (hit base mask)
-                          (when (accept-hit-p hit)
-                            (return-from find-hit hit)))))
-                    (return-from find-hit nil))
-                  (let ((code (are-required-byte-code required)))
-                    (loop for hit of-type fixnum from from below to
-                          when (and (= (char-code (char text hit)) code) (accept-hit-p hit))
-                            return hit)))))
-          (when hit
-            (if max-prefix (max 0 (- (the fixnum hit) max-prefix)) 0)))))))
+      (when (and (are-required-byte-pair-range-p required) (>= (- to from) 16))
+        (let ((probe *are-vector-probe-req-pair-range*))
+          (when probe
+            (let ((hit (funcall (the function probe)
+                                text from to
+                                (are-required-byte-code required)
+                                (are-required-byte-prev0 required)
+                                (are-required-byte-prev1 required)
+                                (are-required-byte-next-low required)
+                                (are-required-byte-next-high required))))
+              (return-from are-required-byte-start
+                (when hit
+                  (if max-prefix (max 0 (- (the fixnum hit) (the fixnum max-prefix))) 0)))))))
+      (let* ((prev-lo (are-required-byte-prev-lo required))
+             (prev-hi (are-required-byte-prev-hi required))
+             (next-lo (are-required-byte-next-lo required))
+             (next-hi (are-required-byte-next-hi required))
+             (has-prev (plusp (logior prev-lo prev-hi)))
+             (has-next (plusp (logior next-lo next-hi))))
+        (flet ((accept-hit-p (hit)
+                 (declare (type fixnum hit))
+                 (and (or (not has-prev)
+                          (are-ascii-mask-member-p (char-code (char text (1- hit)))
+                                                   prev-lo prev-hi))
+                      (or (not has-next)
+                          (are-ascii-mask-member-p (char-code (char text (1+ hit)))
+                                                   next-lo next-hi)))))
+          (declare (inline accept-hit-p))
+          (let ((hit
+                  (block find-hit
+                    #+(and little-endian 64-bit sb-unicode)
+                    (when (>= (- to from) 8)
+                      (let ((any-hit (and (not has-prev) (not has-next) (not max-prefix))))
+                        (do-swar-byte-masks
+                            (base mask text from to (are-required-byte-broadcast required) :ascii t)
+                          (when any-hit (return-from are-required-byte-start 0))
+                          (do-swar-mask-hits (hit base mask)
+                            (when (accept-hit-p hit)
+                              (return-from find-hit hit)))))
+                      (return-from find-hit nil))
+                    (let ((code (are-required-byte-code required)))
+                      (loop for hit of-type fixnum from from below to
+                            when (and (= (char-code (char text hit)) code) (accept-hit-p hit))
+                              return hit)))))
+            (when hit
+              (if max-prefix (max 0 (- (the fixnum hit) max-prefix)) 0))))))))
 
 (defun are-small-dfa-match-p (program text)
   "Search a short subject using the prepared transition table."
