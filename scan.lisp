@@ -2490,6 +2490,68 @@ maximal leftmost-longest match end)."
                   (make-anchored-vm-scanner vm (are-compile-start-probe tree fold)
                                             resolved count source into-p fold)))))))))
 
+(defun scan-try-multiline-direct (resolved fold lookarounds newline-anchor count into-p)
+  "Compile a multiline ^LITERAL... scanner using SIMD literal seeking + split-free DIRECT-VM."
+  (when (and (null lookarounds) newline-anchor (not fold) (<= count 32))
+    (let ((tree (are-nfa-unwrap-singleton-sequences resolved)))
+      (when (and (consp tree) (eq (first tree) :sequence) (eq (second tree) :bol) (cddr tree))
+        (let* ((middle (cddr tree))
+               (require-eos (eq (car (last middle)) :eol))
+               (body (if require-eos (butlast middle) middle))
+               (prefix-codes (loop for node in body
+                                   while (typep node '(integer 0 127))
+                                   collect node)))
+          (when (and (>= (length prefix-codes) 2)
+                     (not require-eos))
+            (let ((vm (compile-direct-vm body count nil nil)))
+              (when (and vm (not (direct-vm-has-splits-p vm)))
+                (let* ((plen (length prefix-codes))
+                       (prefix (make-string plen :element-type 'base-char))
+                       (min-width (direct-vm-min-width vm)))
+                  (loop for c in prefix-codes for i from 0 do (setf (char prefix i) (code-char c)))
+                  (flet ((run (text start end out-starts out-ends)
+                           (declare (optimize (speed 3)))
+                           (let ((base-p (typep text 'simple-base-string)))
+                             (if base-p
+                                 (let ((len (length (the simple-base-string text))))
+                                   (declare (type fixnum len))
+                                   (unless (and (typep start 'fixnum) (typep end 'fixnum)
+                                                (<= 0 (the fixnum start) (the fixnum end) len))
+                                     (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end len)))
+                                 (progn
+                                   (check-type text string)
+                                   (unless (<= 0 start end (length text))
+                                     (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))))
+                             (when out-starts (check-scan-output out-starts out-ends count))
+                             (let ((start (the fixnum start)) (end (the fixnum end)))
+                               (declare (type fixnum start end))
+                               (when (>= (the fixnum (- end start)) min-width)
+                                 (let* ((simple (or base-p (simple-string-p text)))
+                                        (subject (if simple text (scan-subject text start end)))
+                                        (offset (if simple 0 start))
+                                        (from (the fixnum (- start offset)))
+                                        (to (the fixnum (- end offset))))
+                                   (declare (type simple-string subject) (type fixnum offset from to))
+                                   (loop for pos of-type fixnum = from then (the fixnum (1+ (the fixnum hit)))
+                                         while (<= (the fixnum (+ pos min-width)) to)
+                                         for hit = (are-literal-find subject prefix 0 plen nil nil nil nil pos to)
+                                         while hit
+                                         do (when (or (= (the fixnum hit) from)
+                                                      (char= (char subject (the fixnum (1- (the fixnum hit)))) #\Newline))
+                                              (multiple-value-bind (status starts ends match-end)
+                                                  (run-direct-vm-det vm subject (the fixnum hit) to out-starts out-ends offset)
+                                                (when (eq status t)
+                                                  (let ((ms (the fixnum (+ offset (the fixnum hit))))
+                                                        (me (the fixnum (+ offset (the fixnum match-end)))))
+                                                    (return (if out-starts
+                                                                (values ms me count)
+                                                                (values ms me starts ends))))))))))))))
+                    (declare (inline run))
+                    (values (lambda (text start end) (run text start end nil nil))
+                            (when into-p
+                              (lambda (text start end starts ends)
+                                (run text start end starts ends))))))))))))))
+
 (defun make-direct-capture-scan-function (whole vm resolved fold count source min-width
                                           req-lit req-lit-fold req-char0 req-delta req-char1
                                           &optional into-p)
@@ -2819,6 +2881,11 @@ such as (?:[A-Z][a-z]+\\s*){10,100}, and return an AVX2-prefiltered linear-time 
                        (multiple-value-bind (scanner into)
                            (scan-try-anchored-direct resolved fold lookarounds newline-anchor
                                                      count source into-p)
+                         (setf direct-into into)
+                         scanner)
+                       (multiple-value-bind (scanner into)
+                           (scan-try-multiline-direct resolved fold lookarounds newline-anchor
+                                                      count into-p)
                          (setf direct-into into)
                          scanner)
                        (let* ((whole
