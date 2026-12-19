@@ -556,6 +556,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
   (suffix "" :type simple-base-string :read-only t)
   (anchor 0 :type (unsigned-byte 64) :read-only t)
   (anchor-width 0 :type fixnum :read-only t)
+  (anchor-plan nil :read-only t)
   (low 0 :type (unsigned-byte 8) :read-only t)
   (high 0 :type (unsigned-byte 8) :read-only t)
   suffix-anchor capture assertion)
@@ -740,13 +741,23 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
                          (not (<= low (first suffix) high)))
                 (let* ((suffix-anchor (> (length suffix) (length prefix)))
                        (anchor (if suffix-anchor suffix prefix))
-                       (width (min 8 (length anchor))))
+                       (width (min 8 (length anchor)))
+                       (prefix-str (map 'simple-base-string #'code-char prefix))
+                       (suffix-str (map 'simple-base-string #'code-char suffix))
+                       (anchor-str (if suffix-anchor suffix-str prefix-str))
+                       (anchor-start (- (length anchor-str) width)))
                   (make-are-literal-run
-                   :prefix (map 'simple-base-string #'code-char prefix)
-                   :suffix (map 'simple-base-string #'code-char suffix)
+                   :prefix prefix-str
+                   :suffix suffix-str
                    :anchor (loop for code in (last anchor width)
                                  for shift from 0 by 8 sum (ash code shift))
-                   :anchor-width width :low low :high high
+                   :anchor-width width
+                   :anchor-plan
+                   #+(and sbcl little-endian 64-bit)
+                   (when (<= 2 width 8)
+                     (make-are-short-literal anchor-str anchor-start (+ anchor-start width)))
+                   #-(and sbcl little-endian 64-bit) nil
+                   :low low :high high
                    :suffix-anchor suffix-anchor :capture capture :assertion assertion))))))))))
 
 (defun are-compile-nfa (pattern ignore-case &optional capture-p wide-p mandatory-capture-p)
@@ -4109,8 +4120,11 @@ A right-hand state retains only the best split reaching it at the current offset
          (length (length text))
          (width (are-literal-run-anchor-width plan))
          (packed (are-literal-run-anchor plan))
+         (anchor-plan (are-literal-run-anchor-plan plan))
          (low (are-literal-run-low plan))
          (high (are-literal-run-high plan)))
+    (when (< length (the fixnum (+ before after 1)))
+      (return-from are-match-literal-run (values nil nil)))
     #+sb-unicode
     (when (and (= before width) (<= 2 width 4) (= after 1))
       (return-from are-match-literal-run
@@ -4118,11 +4132,18 @@ A right-hand state retains only the best split reaching it at the current offset
                                      (char-code (char suffix 0)))))
     (flet ((seek (start limit)
              (declare (type fixnum start limit))
-             (let* ((probe *are-vector-probe-short-pair*)
-                    (end (1+ (- limit width))))
-               (if (and probe (<= 2 width 3) (>= (- end start) 32))
-                   (funcall probe text start end packed width)
-                   (are-short-literal-find text start limit packed width))))
+             (cond
+               (anchor-plan
+                (let ((probe *are-vector-probe-short-literal*))
+                  (if probe
+                      (funcall (the function probe) anchor-plan text start limit)
+                      (are-short-literal-swar-search anchor-plan text start limit))))
+               (t
+                (let* ((probe *are-vector-probe-short-pair*)
+                       (end (1+ (- limit width))))
+                  (if (and probe (<= 2 width 3) (>= (- end start) 32))
+                      (funcall probe text start end packed width)
+                      (are-short-literal-find text start limit packed width))))))
            (found (start end)
              (declare (type fixnum start end))
              (return-from are-match-literal-run
@@ -4136,7 +4157,7 @@ A right-hand state retains only the best split reaching it at the current offset
                 for hit of-type (or null fixnum) = (seek position length)
                 for end of-type fixnum = (if hit (- hit displacement) (loop-finish))
                 when (or (zerop displacement)
-                         (string= suffix text :start2 end :end2 (+ end after)))
+                         (string= suffix text :end1 displacement :start2 end :end2 hit))
                   do (let ((start
                              (loop for index of-type fixnum downfrom (1- end) to before
                                    while (<= low (char-code (char text index)) high)
@@ -4151,7 +4172,7 @@ A right-hand state retains only the best split reaching it at the current offset
                                                  (seek position (max 0 (- length after 1)))
                 for start of-type fixnum = (if hit (+ hit width) (loop-finish))
                 when (or (zerop displacement)
-                         (string= prefix text :start2 (- start before) :end2 start))
+                         (string= prefix text :end1 displacement :start2 (- start before) :end2 hit))
                   do (let ((end (are-short-range-run-end text start length low high)))
                        (declare (type fixnum end))
                        (when (and (< start end) (<= (+ end after) length)

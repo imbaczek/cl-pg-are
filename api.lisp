@@ -280,15 +280,21 @@ capacity >= (LENGTH TEXT) and not currently in use."
   (when (and (not poll) (typep pattern 'compiled-pattern)
              (typep text 'simple-base-string) (< (length text) 256))
     (let ((program (car (compiled-pattern-boolean-plan pattern))))
-      (when (literal-program-p program)
-        (let ((short-plan (literal-program-short-plan program)))
-          (when short-plan
-            (check-workspace workspace pattern text)
-            (let ((probe *are-vector-probe-short-literal*))
-              (return-from match-p
-                (if probe
-                    (funcall (the function probe) short-plan text 0 (length text))
-                    (are-short-literal-swar-search short-plan text 0 (length text))))))))))
+      (cond
+        ((literal-program-p program)
+         (let ((short-plan (literal-program-short-plan program)))
+           (when short-plan
+             (check-workspace workspace pattern text)
+             (let ((probe *are-vector-probe-short-literal*))
+               (return-from match-p
+                 (if probe
+                     (funcall (the function probe) short-plan text 0 (length text))
+                     (are-short-literal-swar-search short-plan text 0 (length text))))))))
+        ((and (< (length text) 128) (are-nfa-p program))
+         (let ((run (are-nfa-literal-run program)))
+           (when run
+             (check-workspace workspace pattern text)
+             (return-from match-p (not (null (are-match-literal-run run text))))))))))
   (run-pattern pattern text nil poll workspace))
 
 (defun match-span (pattern text &key poll workspace)
