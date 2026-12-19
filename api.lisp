@@ -84,16 +84,17 @@ Safe to share across threads and concurrent matches."
     (declare (ignore newline-stop newline-anchor))
     (when (and (eq syntax :advanced) (not expanded)
                (<= (- (length source) start) +are-pattern-length-limit+))
-      (let ((lc (build-literal-choices source start fold)))
+      (multiple-value-bind (ranges lead-boundary trail-boundary)
+          (literal-choice-ranges source start)
         ;; Keep small unfolded assertion-free alternations on narrow are-nfa
         ;; (which uses 2-branch alt-triples and small-DFA), and dispatch
         ;; folded, boundary-wrapped, or wide alternations to literal-choices.
-        (when (and lc
+        (when (and ranges
                    (or fold
-                       (plusp (literal-choices-lead-boundary lc))
-                       (plusp (literal-choices-trail-boundary lc))
-                       (> (length (literal-choices-codes lc)) 48)))
-          lc)))))
+                       (plusp lead-boundary)
+                       (plusp trail-boundary)
+                       (> (loop for (begin . end) in ranges sum (- end begin)) 48)))
+          (build-literal-choices source start fold))))))
 
 (defun compile-pattern (pattern &key ignore-case (capture t))
   "Compile a PostgreSQL ARE string into an immutable, thread-safe COMPILED-PATTERN.
