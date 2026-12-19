@@ -101,6 +101,9 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 
 (defvar *are-vector-probe-short-pair* nil
   "Optional SIMD probe for two packed bytes in a short base-string slice.")
+(defvar *are-vector-probe-short-literal* nil
+  "Optional SIMD rare-pair probe for a packed 2..8-byte literal in a short base-string slice.")
+(declaim (type (or null function) *are-vector-probe-short-literal*))
 (declaim (type (or null function) *are-vector-probe-short-pair*))
 
 (defvar *are-vector-probe-pair* nil
@@ -822,6 +825,103 @@ The final load stays in bounds and masks lanes already visited."
                    ((< rank rank1)
                     (setf pos1 offset rank1 rank))))
     (values pos0 pos1)))
+
+#+(and sbcl little-endian 64-bit)
+(defstruct (are-short-literal (:constructor %make-are-short-literal))
+  "Precomputed rare-pair plan for an unanchored ASCII literal of 2..8 bytes."
+  (packed 0 :type (unsigned-byte 64) :read-only t)
+  (mask 0 :type (unsigned-byte 64) :read-only t)
+  (bcast0 0 :type (unsigned-byte 64) :read-only t)
+  (bcast1 0 :type (unsigned-byte 64) :read-only t)
+  (width 2 :type (integer 2 8) :read-only t)
+  (pos0 0 :type (integer 0 7) :read-only t)
+  (pos1 1 :type (integer 0 7) :read-only t)
+  (max-pos 1 :type (integer 0 7) :read-only t)
+  (c0 0 :type (unsigned-byte 8) :read-only t)
+  (c1 0 :type (unsigned-byte 8) :read-only t))
+
+#+(and sbcl little-endian 64-bit)
+(defun make-are-short-literal (pattern first last)
+  "Build a rare-pair short literal plan for ASCII PATTERN[FIRST..LAST) of width 2..8."
+  (declare (type simple-string pattern) (type fixnum first last))
+  (let* ((width (- last first))
+         (packed (loop for index from first below last
+                       for shift from 0 by 8
+                       sum (ash (char-code (char pattern index)) shift)))
+         (mask (ldb (byte (* width 8) 0) #xffffffffffffffff)))
+    (multiple-value-bind (pos0 pos1) (are-literal-rare-pair pattern first last nil)
+      (let ((c0 (char-code (char pattern (+ first pos0))))
+            (c1 (char-code (char pattern (+ first pos1)))))
+        (%make-are-short-literal
+         :packed packed :mask mask
+         :bcast0 (swar-broadcast c0) :bcast1 (swar-broadcast c1)
+         :width width :pos0 pos0 :pos1 pos1 :max-pos (max pos0 pos1)
+         :c0 c0 :c1 c1)))))
+
+#+(and sbcl little-endian 64-bit)
+(defun are-short-literal-swar-search (plan text start end)
+  "Search a validated base-string slice [START, END) using a rare-pair SWAR plan."
+  (declare (type are-short-literal plan)
+           (type simple-base-string text)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 0)))
+  (let* ((width (are-short-literal-width plan))
+         (limit (- end width)))
+    (declare (type fixnum limit))
+    (when (< limit start)
+      (return-from are-short-literal-swar-search nil))
+    (let* ((pos0 (are-short-literal-pos0 plan))
+           (pos1 (are-short-literal-pos1 plan))
+           (max-pos (are-short-literal-max-pos plan))
+           (last-word (- end 8))
+           (last-pair (- last-word max-pos)))
+      (declare (type fixnum last-word last-pair))
+      (when (< last-pair start)
+        (let ((c0 (are-short-literal-c0 plan))
+              (c1 (are-short-literal-c1 plan))
+              (packed (are-short-literal-packed plan)))
+          (return-from are-short-literal-swar-search
+            (loop for index of-type fixnum from start to limit
+                  when (and (= (char-code (char text (+ index pos0))) c0)
+                            (= (char-code (char text (+ index pos1))) c1)
+                            (loop for byte of-type fixnum below width
+                                  always (= (ldb (byte 8 (* byte 8)) packed)
+                                            (char-code (char text (+ index byte))))))
+                    return index))))
+      (let ((bcast0 (are-short-literal-bcast0 plan))
+            (bcast1 (are-short-literal-bcast1 plan))
+            (packed (are-short-literal-packed plan))
+            (mask (are-short-literal-mask plan)))
+        (sb-sys:with-pinned-objects (text)
+          (let ((data (sb-sys:vector-sap text)))
+            (flet ((check8 (base skip)
+                     (declare (type fixnum base) (type (integer 0 7) skip))
+                     (let ((candidates (logand (swar-tail-mask skip)
+                                               (swar-eq (sb-sys:sap-ref-64 data (+ base pos0)) bcast0))))
+                       (declare (type (unsigned-byte 64) candidates))
+                       (when (plusp candidates)
+                         (setf candidates (logand candidates
+                                                  (swar-eq (sb-sys:sap-ref-64 data (+ base pos1)) bcast1)))
+                         (loop while (plusp candidates)
+                               for lane of-type (integer 0 7) = (swar-first-lane candidates)
+                               for pos of-type fixnum = (+ base lane)
+                               while (<= pos limit)
+                               for word of-type (unsigned-byte 64) =
+                                 (if (<= pos last-word)
+                                     (sb-sys:sap-ref-64 data pos)
+                                     (ash (sb-sys:sap-ref-64 data last-word)
+                                          (* (the (integer -7 -1) (- last-word pos)) 8)))
+                               when (= packed (logand mask word))
+                                 do (return-from are-short-literal-swar-search pos)
+                               do (setf candidates (logand candidates (1- candidates))))))))
+              (declare (inline check8))
+              (loop with full-limit of-type fixnum = (min limit last-pair)
+                    for index of-type fixnum from start by 8
+                    while (<= index full-limit)
+                    do (check8 index 0)
+                    finally (when (<= index limit)
+                              (check8 last-pair (the (integer 0 7) (- index last-pair))))))))
+        nil))))
 
 #+(and linux sb-unicode)
 (sb-alien:define-alien-routine ("wmemchr" are-wmemchr) sb-alien:system-area-pointer

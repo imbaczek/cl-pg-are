@@ -1172,7 +1172,8 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
         (last (literal-program-last literal))
         (fold (literal-program-fold literal))
         (anchored-start (literal-program-anchored-start literal))
-        (anchored-end (literal-program-anchored-end literal)))
+        (anchored-end (literal-program-anchored-end literal))
+        (short-plan (literal-program-short-plan literal)))
     (lambda (text start end)
       (declare (optimize (speed 3)))
       (check-type text string)
@@ -1182,10 +1183,31 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
         (declare (type fixnum start end))
         (let* ((simple (simple-string-p text))
                (subject (if simple text (scan-subject text start end)))
-               (offset (if simple 0 start)))
+               (offset (if simple 0 start))
+               (sub-start (- start offset))
+               (sub-end (- end offset)))
+          (declare (type fixnum offset sub-start sub-end))
+          #+(and sbcl little-endian 64-bit)
+          (if (and short-plan (typep subject 'simple-base-string)
+                   (< (- sub-end sub-start) 256))
+              (let* ((probe *are-vector-probe-short-literal*)
+                     (hit (if probe
+                              (funcall (the function probe) short-plan subject sub-start sub-end)
+                              (are-short-literal-swar-search short-plan subject sub-start sub-end))))
+                (when hit
+                  (let ((match-start (+ offset (the fixnum hit))))
+                    (values match-start
+                            (the fixnum (+ match-start (are-short-literal-width short-plan)))
+                            #() #()))))
+              (multiple-value-bind (match-start match-end)
+                  (are-literal-find subject pattern first last fold anchored-start anchored-end nil
+                                    sub-start sub-end)
+                (when match-start
+                  (values (+ offset match-start) (+ offset match-end) #() #()))))
+          #-(and sbcl little-endian 64-bit)
           (multiple-value-bind (match-start match-end)
               (are-literal-find subject pattern first last fold anchored-start anchored-end nil
-                                (- start offset) (- end offset))
+                                sub-start sub-end)
             (when match-start
               (values (+ offset match-start) (+ offset match-end) #() #()))))))))
 
