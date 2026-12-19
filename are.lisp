@@ -1120,9 +1120,9 @@ The third value is a diagnostic if the prefix is invalid."
 (declaim (inline are-escape-atom))
 (defun are-escape-atom (code)
   "Convert a decoded character escape CODE to an atom value.
-Literal codes outside SBCL's character range (>= CHAR-CODE-LIMIT) can never
-match any character and would collide with packed atom tag bits (bits 28-30),
-so map them to the consuming non-matching atom +ARE-NEVER+."
+Literal codes at or above CHAR-CODE-LIMIT cannot match a character and
+may collide with packed atom tag bits (bits 28-30). Map them to the
+consuming non-matching atom +ARE-NEVER+."
   (declare (type (unsigned-byte 32) code))
   (if (and (>= code char-code-limit) (< code +are-dot+))
       +are-never+
@@ -2025,7 +2025,7 @@ Return its width and anchors, or NIL if another matcher must handle it."
 
 (defun are-fixed-find (text atoms width fold anchored-start anchored-end poll
                        &optional (subject-start 0) (subject-end (length text)))
-  ;; Specialize character loads once for each of SBCL's two string layouts.
+  ;; Specialize character loads when base and wide strings have distinct layouts.
   (%with-string-layout text
     (are-fixed-find-core text atoms width fold anchored-start anchored-end poll subject-start subject-end)))
 

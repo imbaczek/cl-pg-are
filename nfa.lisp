@@ -5,7 +5,7 @@
 (defconstant +are-nfa-states+ (integer-length most-positive-fixnum))
 
 (defun are-class-complement (ranges)
-  "Return the gaps in a sorted class, up to the largest SBCL character code."
+  "Return the gaps in a sorted class for character codes below CHAR-CODE-LIMIT."
   (let ((start 0)
         (complement nil))
     (dolist (range ranges)
@@ -3433,7 +3433,7 @@ Execution follows a tiered pre-filter pipeline before falling back to the NFA:
                                      (return-from are-nfa-match-core nil)))))
           (%with-string-layout text
             (dfa-scan)))))
-    ;; Specialize character loads for each SBCL string representation.
+    ;; Select the string layout once before entering the scan loop.
     (macrolet ((scan ()
                  '(loop for position of-type fixnum from start-position to length
                    do (when (and poll (zerop (logand position 4095))) (funcall poll))
