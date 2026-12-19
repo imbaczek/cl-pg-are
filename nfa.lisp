@@ -4255,6 +4255,14 @@ A right-hand state retains only the best split reaching it at the current offset
              (next-hi (are-required-byte-next-hi required))
              (has-prev (plusp (logior prev-lo prev-hi)))
              (has-next (plusp (logior next-lo next-hi))))
+        (when (and (not has-prev) (not has-next) (>= (- to from) 16))
+          (let ((probe *are-vector-probe-char*))
+            (when probe
+              (let ((hit (funcall (the function probe) text from to
+                                  (are-required-byte-code required))))
+                (return-from are-required-byte-start
+                  (when hit
+                    (if max-prefix (max 0 (- (the fixnum hit) (the fixnum max-prefix))) 0)))))))
         (flet ((accept-hit-p (hit)
                  (declare (type fixnum hit))
                  (and (or (not has-prev)
@@ -4295,7 +4303,23 @@ A right-hand state retains only the best split reaching it at the current offset
           (required (are-nfa-required-byte program)))
       (declare (type fixnum start))
       (when (and required (typep text 'simple-base-string))
-        (let ((restart (are-required-byte-start required text length)))
+        (let* ((from (are-required-byte-min-prefix required))
+               (to (- length (are-required-byte-min-suffix required)))
+               (probe *are-vector-probe-char*)
+               (restart
+                 (cond
+                   ((>= from to) nil)
+                   ((and probe (>= (- to from) 16)
+                         (zerop (logior (are-required-byte-prev-lo required)
+                                        (are-required-byte-prev-hi required)
+                                        (are-required-byte-next-lo required)
+                                        (are-required-byte-next-hi required))))
+                    (let ((hit (funcall (the function probe) text from to
+                                        (are-required-byte-code required))))
+                      (when hit
+                        (let ((max-prefix (are-required-byte-max-prefix required)))
+                          (if max-prefix (max 0 (- (the fixnum hit) (the fixnum max-prefix))) 0)))))
+                   (t (are-required-byte-start required text length)))))
           (unless restart (return-from are-small-dfa-match-p nil))
           (setf start restart)))
       (when (and teddy (typep text 'simple-base-string) (>= length 17))

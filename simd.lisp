@@ -1420,7 +1420,8 @@ overlapping final load where possible. Wide strings finish with a scalar tail."
        (declare (type fixnum index span))
        (cond
          ((>= span 32)
-          (let ((tbl *are-byte-broadcast-table*))
+          (let ((tbl (load-time-value *are-byte-broadcast-table* t)))
+            (declare (type (simple-array (signed-byte 8) (*)) tbl))
             (let ((found
                     (prog1
                         (block probe-avx2
@@ -1495,6 +1496,27 @@ overlapping final load where possible. Wide strings finish with a scalar tail."
                           nil)
                       (sb-simd-avx:vzeroupper))))
               (return-from are-vector-probe-char found))))
+         ((>= span 16)
+          (let ((tbl (load-time-value *are-byte-broadcast-table* t)))
+            (declare (type (simple-array (signed-byte 8) (*)) tbl))
+            (sb-sys:with-pinned-objects (text tbl)
+              (let* ((data (sb-sys:vector-sap text))
+                     (v0 (sb-simd-avx:s8.16-sap-ref (sb-sys:vector-sap tbl) (ash code 5)))
+                     (m0 (sb-simd-avx:u8.16-movemask
+                          (sb-simd-avx:s8.16= (sb-simd-avx:s8.16-sap-ref data start) v0))))
+                (declare (type (unsigned-byte 32) m0))
+                (when (plusp m0)
+                  (return-from are-vector-probe-char (the fixnum (+ start (are-mask-ctz m0)))))
+                (when (> span 16)
+                  (let* ((limit1 (- end 16))
+                         (tail (+ start 16))
+                         (m1 (ash (sb-simd-avx:u8.16-movemask
+                                   (sb-simd-avx:s8.16= (sb-simd-avx:s8.16-sap-ref data limit1) v0))
+                                  (the (integer -15 -1) (- limit1 tail)))))
+                    (declare (type fixnum limit1 tail) (type (unsigned-byte 32) m1))
+                    (when (plusp m1)
+                      (return-from are-vector-probe-char (the fixnum (+ tail (are-mask-ctz m1))))))))))
+          (return-from are-vector-probe-char nil))
          ((>= span 8)
           (do-swar-byte-masks (base mask text start end (swar-broadcast code))
             (return-from are-vector-probe-char
