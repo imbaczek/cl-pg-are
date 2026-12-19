@@ -43,14 +43,31 @@
           (cons prefix suffix)
           (scan-program selected fold lookarounds source)))))
 
+(defun scan-node-has-lookaround-or-backref-p (node)
+  (when (consp node)
+    (case (first node)
+      ((:lookaround :backref) t)
+      (:capture (scan-node-has-lookaround-or-backref-p (second node)))
+      (:repeat (scan-node-has-lookaround-or-backref-p (second node)))
+      ((:sequence :alternate) (some #'scan-node-has-lookaround-or-backref-p (rest node))))))
+
 (defun scan-capture-plan-fast-p (tree index fold)
   "Return T when SCAN-CAPTURE-PLAN on INDEX is guaranteed to compile via trim or
-an NFA capture plan within +ARE-COMPILE-WORK-LIMIT+."
+an NFA/sequence capture plan within +ARE-COMPILE-WORK-LIMIT+."
   (let ((selected (select-capture-in-tree tree index)))
     (or (multiple-value-bind (pre suf) (are-nfa-capture-trim selected)
           (and (typep pre 'fixnum) (typep suf 'fixnum)))
         (and (<= (are-nfa-build-steps selected fold) +are-compile-work-limit+)
-             (are-capture-plan-supported-p selected)))))
+             (or (are-capture-plan-supported-p selected)
+                 ;; A top-level :SEQUENCE whose direct child holds the sole
+                 ;; capture (no enclosing :ALTERNATE) and has no nested
+                 ;; constrained/lookaround nodes is split cleanly at mixed
+                 ;; preference boundaries by ARE-BUILD-CAPTURE-SEQUENCE.
+                 (and (consp selected) (eq (first selected) :sequence)
+                      (let ((first (are-nfa-first-capture selected)))
+                        (and first
+                             (member first (rest selected) :test #'eq)
+                             (not (scan-node-has-lookaround-or-backref-p selected))))))))))
 
 (defstruct scan-capture-layout
   (count 0 :read-only t)
