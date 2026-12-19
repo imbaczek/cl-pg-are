@@ -1345,7 +1345,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
         (otherwise 0))
       0))
 
-(declaim (ftype (function (t) t) direct-vm-eligible-p))
+(declaim (ftype (function (t &optional t) t) direct-vm-eligible-p))
 
 (defun scan-class-single-ascii-range (node)
   "If NODE is (:CLASS NIL #((lo . hi))) with 0 <= lo <= hi <= 127, return (VALUES lo hi)."
@@ -1379,41 +1379,108 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
 
 (declaim (ftype (function (t &optional t) t) direct-vm-width-ordered-seq-p))
 
-(defun direct-vm-width-ordered-p (node)
-  ;; Given a fixed start, the VM can enumerate a fixed-width repeat's endpoints
-  ;; in ARE preference order. Other repetitions can trade off iteration widths.
+(declaim (ftype (function (t) t) direct-vm-unique-end-p direct-vm-unique-end-seq-p))
+
+(defun direct-vm-single-char-disjoint-from-mask-p (body lo hi)
+  (declare (type (unsigned-byte 64) lo hi))
+  (cond
+    ((typep body '(integer 0 127))
+     (not (if (< body 64) (logbitp body lo) (logbitp (- body 64) hi))))
+    ((typep body '(unsigned-byte 32))
+     (loop for c below 128
+           never (and (if (< c 64) (logbitp c lo) (logbitp (- c 64) hi))
+                      (are-fixed-atom-p body c))))
+    ((and (consp body) (eq (first body) :class))
+     (multiple-value-bind (blo bhi) (direct-vm-class-masks body)
+       (and (zerop (logand blo lo)) (zerop (logand bhi hi)))))
+    (t nil)))
+
+(defun direct-vm-tail-ascii-mask (tail-nodes)
+  (when tail-nodes
+    (let ((seq (if (null (rest tail-nodes)) (first tail-nodes) (cons :sequence tail-nodes))))
+      (when (plusp (are-nfa-minimum-width seq))
+        (multiple-value-bind (lo hi all-ascii-p) (are-tree-edge-ascii-mask seq nil)
+          (when (and all-ascii-p (plusp (logior lo hi)))
+            (values lo hi)))))))
+
+(defun direct-vm-delimited-by-tail-p (node tail-nodes)
+  (when tail-nodes
+    (or (direct-vm-delimited-repeat-p node (first tail-nodes))
+        (let ((inner (loop for child = (are-nfa-unwrap-singleton-sequences node)
+                                then (are-nfa-unwrap-singleton-sequences (second child))
+                           while (and (consp child) (eq (first child) :capture))
+                           finally (return child))))
+          (when (and (consp inner) (eq (first inner) :repeat))
+            (multiple-value-bind (tlo thi) (direct-vm-tail-ascii-mask tail-nodes)
+              (when tlo
+                (let ((body (are-nfa-unwrap-singleton-sequences (second inner)))
+                      (min (third inner))
+                      (max (fourth inner)))
+                  (or (direct-vm-single-char-disjoint-from-mask-p body tlo thi)
+                      (and (eql min 0) (eql max 1)
+                           (plusp (are-nfa-minimum-width body))
+                           (direct-vm-unique-end-p body)
+                           (multiple-value-bind (blo bhi all-ascii-p)
+                               (are-tree-edge-ascii-mask body nil)
+                             (and all-ascii-p
+                                  (zerop (logand blo tlo))
+                                  (zerop (logand bhi thi))))))))))))))
+
+(defun direct-vm-unique-end-seq-p (nodes)
+  (loop for tail on nodes
+        for child = (first tail)
+        always (or (direct-vm-unique-end-p child)
+                   (and (rest tail)
+                        (direct-vm-delimited-by-tail-p child (rest tail))))))
+
+(defun direct-vm-unique-end-p (node)
+  "True when NODE has at most one possible match endpoint from any fixed start."
   (or (are-nfa-fixed-width node)
-      (case (first node)
-        (:capture (direct-vm-width-ordered-p (second node)))
-        (:sequence (direct-vm-width-ordered-seq-p (rest node)))
-        (:alternate (every #'direct-vm-width-ordered-p (rest node)))
-        (:repeat (or (are-nfa-fixed-width (second node))
-                     (and (eql (fourth node) 1)
-                          (direct-vm-width-ordered-p (second node))))))))
+      (and (consp node)
+           (case (first node)
+             (:capture (direct-vm-unique-end-p (second node)))
+             (:sequence (direct-vm-unique-end-seq-p (rest node)))
+             (:alternate (and (direct-vm-disjoint-branches-p (rest node))
+                              (every #'direct-vm-unique-end-p (rest node))))))))
+
+(defun direct-vm-width-ordered-p (node)
+  ;; Given a fixed start, the VM can enumerate a fixed-width or unique-end
+  ;; positive-width repeat's endpoints in ARE preference order.
+  (or (are-nfa-fixed-width node)
+      (and (consp node)
+           (case (first node)
+             (:capture (direct-vm-width-ordered-p (second node)))
+             (:sequence (direct-vm-width-ordered-seq-p (rest node)))
+             (:alternate (every #'direct-vm-width-ordered-p (rest node)))
+             (:repeat (or (are-nfa-fixed-width (second node))
+                          (and (plusp (are-nfa-minimum-width (second node)))
+                               (direct-vm-unique-end-p (second node)))
+                          (and (eql (fourth node) 1)
+                               (direct-vm-width-ordered-p (second node)))))))))
 
 (defun direct-vm-width-ordered-seq-p (nodes &optional end)
   ;; A later variable-width child can overtake an earlier endpoint choice.
-  ;; Fixed-width nodes and runs bounded by a disjoint successor before any
-  ;; choice determine their endpoints from the input.
+  ;; Fixed-width and unique-end nodes or runs bounded by a disjoint successor
+  ;; before any choice determine their endpoints from the input.
   (loop with variable-width = nil
         for tail on nodes for child = (if (eq tail end) (loop-finish) (first tail))
-        always (or (are-nfa-fixed-width child)
+        always (or (direct-vm-unique-end-p child)
                    (and (not variable-width)
-                        (or (and (not (eq (rest tail) end))
-                                 (direct-vm-delimited-repeat-p child (second tail)))
+                        (or (and (rest tail)
+                                 (direct-vm-delimited-by-tail-p child (rest tail)))
                             (progn
                               (setf variable-width t)
                               (direct-vm-width-ordered-p child)))))))
 
-(defun direct-vm-eligible-seq-p (nodes)
+(defun direct-vm-eligible-seq-p (nodes &optional ignore-invariant)
   "Check each sequence split the VM must order for ARE capture dissection."
   (loop with prefix = nodes
         for tail on nodes
         for child = (first tail)
         for capture = (are-nfa-first-capture child)
-        unless (and (direct-vm-eligible-p child)
+        unless (and (direct-vm-eligible-p child ignore-invariant)
                     (or (null (rest tail))
-                        (and (/= (direct-vm-effective-preference-bits child) 3)
+                        (and (/= (direct-vm-effective-preference-bits child ignore-invariant) 3)
                              (or (not capture) (direct-vm-width-ordered-p child))))
                     ;; Earlier captures have already fixed their splits.
                     (or (not capture) (direct-vm-width-ordered-seq-p prefix tail)))
@@ -1421,7 +1488,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
         when capture do (setf prefix (rest tail))
         finally (return t)))
 
-(defun direct-vm-eligible-p (node)
+(defun direct-vm-eligible-p (node &optional ignore-invariant)
   "Check that NODE uses only constructs where single-pass backtracking matches ARE semantics."
   (cond
     ((typep node '(unsigned-byte 32)) t)
@@ -1429,14 +1496,15 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
     (t
      (case (first node)
        (:class t)
-       (:capture (direct-vm-eligible-p (second node)))
-       (:sequence (direct-vm-eligible-seq-p (rest node)))
+       (:capture (direct-vm-eligible-p (second node) ignore-invariant))
+       (:sequence (direct-vm-eligible-seq-p (rest node) ignore-invariant))
        (:alternate (and (direct-vm-disjoint-branches-p (rest node))
-                        (every #'direct-vm-eligible-p (rest node))))
+                        (every (lambda (b) (direct-vm-eligible-p b ignore-invariant)) (rest node))))
        (:repeat
         (destructuring-bind (body min max pref) (rest node)
           (let* ((has-cap (plusp (capture-count-in-tree body)))
-                 (body-bits (direct-vm-effective-preference-bits body (eq pref :longer)))
+                 (child-ignore (or ignore-invariant (eq pref :longer)))
+                 (body-bits (direct-vm-effective-preference-bits body child-ignore))
                  ;; Reject nested opposite-preference quantifiers whose outer-first
                  ;; ARE dissection differs from local depth-first backtracking.
                  (pref-ok (cond
@@ -1462,7 +1530,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                                    (let ((w (are-nfa-fixed-width body)))
                                      (and w (plusp w)))))
                           (direct-vm-unconditional-captures-p body)))
-                 (direct-vm-eligible-p body)))))
+                 (direct-vm-eligible-p body child-ignore)))))
        (otherwise nil)))))
 
 (defun direct-vm-dot-tail (node suffix)
@@ -1536,18 +1604,23 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                           (eql (third node) 0) (eql (fourth node) 1))
                  (are-leading-exact-code (second node))))
              (emit-prefix-repeat (node rest-nodes)
-               (when (and (consp node) (eq (first node) :repeat) (rest rest-nodes)
+               (when (and (consp node) (eq (first node) :repeat) rest-nodes
                           (null (fourth node)) (<= (third node) 1)
                           (not (eq (fifth node) :shorter)))
-                 (let ((class (second node))
-                       (optional (optional-code (first rest-nodes)))
-                       (following (are-leading-exact-code (second rest-nodes))))
-                   (when (and (consp class) (eq (first class) :class)
-                              optional following
-                              (not (direct-vm-class-accepts-code-p class optional))
-                              (not (direct-vm-class-accepts-code-p class following)))
-                     (emit +vm-class-run+ (intern-class class) (third node))
-                     t))))
+                 (let ((class (second node)))
+                   (when (and (consp class) (eq (first class) :class))
+                     (let ((optional (optional-code (first rest-nodes)))
+                           (following (and (rest rest-nodes) (are-leading-exact-code (second rest-nodes)))))
+                       (cond
+                         ((and optional following
+                               (not (direct-vm-class-accepts-code-p class optional))
+                               (not (direct-vm-class-accepts-code-p class following)))
+                          (emit +vm-class-run+ (intern-class class) (third node))
+                          t)
+                         ((multiple-value-bind (tlo thi) (direct-vm-tail-ascii-mask rest-nodes)
+                            (and tlo (direct-vm-single-char-disjoint-from-mask-p class tlo thi)))
+                          (emit +vm-class-run+ (intern-class class) (third node))
+                          t)))))))
              (emit-optional (node rest-nodes)
                (let ((optional (optional-code node))
                      (following (are-leading-exact-code (first rest-nodes))))
@@ -1803,7 +1876,8 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                  (aref cap-starts (1+ a1)) from
                  (aref cap-ends (1+ a1)) last)
            (return-from ,fn-name
-             (direct-vm-match-result cap-count cap-starts cap-ends end)))))))
+             (direct-vm-match-result cap-count cap-starts cap-ends end
+                                     out-starts out-ends offset)))))))
 
 (defmacro direct-vm-class-match (id code lo hi non-ascii classes)
   `(if (< ,code 128)
@@ -1816,25 +1890,38 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
              (= 1 (sbit ,non-ascii ,id))))))
 
 (declaim (inline direct-vm-match-result))
-(defun direct-vm-match-result (count cap-starts cap-ends end)
-  (declare (type fixnum count end)
+(defun direct-vm-match-result (count cap-starts cap-ends end &optional out-starts out-ends (offset 0))
+  (declare (type fixnum count end offset)
            (type (simple-array fixnum (*)) cap-starts cap-ends)
+           (type (or null simple-vector) out-starts out-ends)
            (optimize (speed 3) (safety 0)))
-  (if (zerop count)
-      (values t #() #() end)
-      (let ((starts (make-array count :initial-element nil))
-            (ends (make-array count :initial-element nil)))
-        (dotimes (i count)
-          (let ((start (aref cap-starts i)))
-            (when (>= start 0)
-              (setf (svref starts i) start
-                    (svref ends i) (aref cap-ends i)))))
-        (values t starts ends end))))
+  (cond
+    (out-starts
+     (dotimes (i count)
+       (let ((start (aref cap-starts i)))
+         (if (>= start 0)
+             (setf (svref out-starts i) (the fixnum (+ offset start))
+                   (svref out-ends i) (the fixnum (+ offset (aref cap-ends i))))
+             (setf (svref out-starts i) nil
+                   (svref out-ends i) nil))))
+     (values t out-starts out-ends end))
+    ((zerop count)
+     (values t #() #() end))
+    (t
+     (let ((starts (make-array count :initial-element nil))
+           (ends (make-array count :initial-element nil)))
+       (dotimes (i count)
+         (let ((start (aref cap-starts i)))
+           (when (>= start 0)
+             (setf (svref starts i) (the fixnum (+ offset start))
+                   (svref ends i) (the fixnum (+ offset (aref cap-ends i)))))))
+       (values t starts ends end)))))
 
-(defun run-direct-vm-det (vm text start end)
+(defun run-direct-vm-det (vm text start end &optional out-starts out-ends (offset 0))
   "Zero-backtrack fast path for DIRECT-VM when HAS-SPLITS-P is NIL."
   (declare (ignorable end)
-           (type direct-vm vm) (type simple-string text) (type fixnum start end)
+           (type direct-vm vm) (type simple-string text) (type fixnum start end offset)
+           (type (or null simple-vector) out-starts out-ends)
            (optimize (speed 3) (safety 0)))
   (let* ((code (direct-vm-code vm))
          (class-lo (direct-vm-class-lo vm))
@@ -1866,7 +1953,8 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                       (case op
                         (#.+vm-match+
                          (return-from run-direct-vm-det
-                           (direct-vm-match-result cap-count cap-starts cap-ends pos)))
+                           (direct-vm-match-result cap-count cap-starts cap-ends pos
+                                                   out-starts out-ends offset)))
                         (#.+vm-eos+
                          (if (= pos end) (incf pc) (return-from run-direct-vm-det (values nil nil nil))))
                         (#.+vm-lit+
@@ -1966,13 +2054,15 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
       (%with-string-layout text
         (run-loop)))))
 
-(defun run-direct-vm (vm text start end)
+(defun run-direct-vm (vm text start end &optional out-starts out-ends (offset 0))
   "Execute VM on TEXT[START, END). Returns (VALUES T STARTS ENDS MATCH-END) on match,
 (VALUES NIL NIL NIL) on miss, or (VALUES :FALLBACK NIL NIL) if step/stack budget exceeded."
-  (declare (type direct-vm vm) (type simple-string text) (type fixnum start end)
+  (declare (type direct-vm vm) (type simple-string text) (type fixnum start end offset)
+           (type (or null simple-vector) out-starts out-ends)
            (optimize (speed 3) (safety 0)))
   (unless (direct-vm-has-splits-p vm)
-    (return-from run-direct-vm (run-direct-vm-det vm text start end)))
+    (return-from run-direct-vm
+      (run-direct-vm-det vm text start end out-starts out-ends offset)))
   (let* ((code (direct-vm-code vm))
          (class-lo (direct-vm-class-lo vm))
          (class-hi (direct-vm-class-hi vm))
@@ -2034,7 +2124,8 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                           (case op
                             (#.+vm-match+
                              (return-from run-direct-vm
-                               (direct-vm-match-result cap-count cap-starts cap-ends pos)))
+                               (direct-vm-match-result cap-count cap-starts cap-ends pos
+                                                       out-starts out-ends offset)))
                             (#.+vm-eos+
                              (if (= pos end) (incf pc) (fail)))
                             (#.+vm-lit+
@@ -2408,7 +2499,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
       (let ((ready (%ensure-cached scanner lock (funcall build))))
         (funcall ready text start end)))))
 
-(defun make-anchored-vm-scanner (vm start-probe tree count source)
+(defun make-anchored-vm-scanner (vm start-probe tree count source &optional into-p)
   (let* ((min-width (direct-vm-min-width vm))
          (fallback
            (when (direct-vm-has-splits-p vm)
@@ -2425,33 +2516,52 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                (if fast-ok
                    (make-lazy-scan-fallback build)
                    (funcall build))))))
-    (lambda (text start end)
-      (declare (optimize (speed 3)))
-      (check-type text string)
-      (unless (<= 0 start end (length text))
-        (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
-      (let ((start start) (end end))
-        (declare (type fixnum start end))
-        (when (>= (- end start) min-width)
-          (let* ((simple (simple-string-p text))
-                 (subject (if simple text (scan-subject text start end)))
-                 (offset (if simple 0 start))
-                 (from (- start offset))
-                 (to (- end offset)))
-            (when (or (not start-probe) (are-start-probe-p start-probe subject from to))
-              (multiple-value-bind (status starts ends match-end)
-                  (run-direct-vm vm subject from to)
-                (cond
-                  ((eq status t)
-                   ;; Convert capture offsets back to the original text after a slice copy.
-                   (when (plusp offset)
-                     (dotimes (i (length starts))
-                       (when (svref starts i)
-                         (incf (svref starts i) offset)
-                         (incf (svref ends i) offset))))
-                   (values start (+ offset match-end) starts ends))
-                  ((eq status :fallback)
-                   (funcall fallback text start end)))))))))))
+    (values
+     (lambda (text start end)
+       (declare (optimize (speed 3)))
+       (check-type text string)
+       (unless (<= 0 start end (length text))
+         (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
+       (let ((start start) (end end))
+         (declare (type fixnum start end))
+         (when (>= (- end start) min-width)
+           (let* ((simple (simple-string-p text))
+                  (subject (if simple text (scan-subject text start end)))
+                  (offset (if simple 0 start))
+                  (from (- start offset))
+                  (to (- end offset)))
+             (when (or (not start-probe) (are-start-probe-p start-probe subject from to))
+               (multiple-value-bind (status starts ends match-end)
+                   (run-direct-vm vm subject from to nil nil offset)
+                 (cond
+                   ((eq status t)
+                    (values start (+ offset match-end) starts ends))
+                   ((eq status :fallback)
+                    (funcall fallback text start end)))))))))
+     (when into-p
+       (lambda (text start end starts ends)
+         (declare (optimize (speed 3)))
+         (check-type text string)
+         (unless (<= 0 start end (length text))
+           (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
+         (check-scan-output starts ends count)
+         (let ((start start) (end end))
+           (declare (type fixnum start end))
+           (when (>= (- end start) min-width)
+             (let* ((simple (simple-string-p text))
+                    (subject (if simple text (scan-subject text start end)))
+                    (offset (if simple 0 start))
+                    (from (- start offset))
+                    (to (- end offset)))
+               (when (or (not start-probe) (are-start-probe-p start-probe subject from to))
+                 (multiple-value-bind (status out-s out-e match-end)
+                     (run-direct-vm vm subject from to starts ends offset)
+                   (declare (ignore out-s out-e))
+                   (cond
+                     ((eq status t)
+                      (values start (+ offset match-end) count))
+                     ((eq status :fallback)
+                      (copy-scan-captures fallback text start end count starts ends)))))))))))))
 
 (defun scan-try-anchored-direct (resolved fold lookarounds newline-anchor count source into-p)
   "Compile an anchored direct scanner when the VM can select the complete match."
@@ -2463,13 +2573,14 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                (vm (compile-direct-vm middle count require-eos)))
           ;; A prefix can stop before END only when the VM has one possible path.
           (when (and vm (or require-eos (not (direct-vm-has-splits-p vm))))
-            (let ((scanner (make-anchored-vm-scanner vm (are-compile-start-probe tree nil)
-                                                     resolved count source)))
-              (multiple-value-bind (separator field-count checks accept)
-                  (when require-eos (compile-captured-fields middle))
-                (if separator
-                    (make-captured-fields-scanner separator field-count checks accept scanner into-p)
-                    scanner)))))))))
+            (multiple-value-bind (separator field-count checks accept)
+                (when require-eos (compile-captured-fields middle))
+              (if separator
+                  (let ((scanner (make-anchored-vm-scanner vm (are-compile-start-probe tree nil)
+                                                           resolved count source)))
+                    (make-captured-fields-scanner separator field-count checks accept scanner into-p))
+                  (make-anchored-vm-scanner vm (are-compile-start-probe tree nil)
+                                            resolved count source into-p)))))))))
 
 (defun make-direct-capture-scan-function (whole vm resolved fold count source min-width
                                           req-lit req-lit-fold req-char0 req-delta req-char1)
