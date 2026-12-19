@@ -78,6 +78,23 @@ Safe to share across threads and concurrent matches."
                                      (make-are-short-literal source first last))
                                    #-(and sbcl little-endian 64-bit) nil))))))
 
+(defun compile-literal-choices-program (source ignore-case &optional newline-stop newline-anchor expanded)
+  (multiple-value-bind (start syntax fold newline-stop newline-anchor expanded)
+      (are-prefix source ignore-case newline-stop newline-anchor expanded)
+    (declare (ignore newline-stop newline-anchor))
+    (when (and (eq syntax :advanced) (not expanded)
+               (<= (- (length source) start) +are-pattern-length-limit+))
+      (let ((lc (build-literal-choices source start fold)))
+        ;; Keep small unfolded assertion-free alternations on narrow are-nfa
+        ;; (which uses 2-branch alt-triples and small-DFA), and dispatch
+        ;; folded, boundary-wrapped, or wide alternations to literal-choices.
+        (when (and lc
+                   (or fold
+                       (plusp (literal-choices-lead-boundary lc))
+                       (plusp (literal-choices-trail-boundary lc))
+                       (> (length (literal-choices-codes lc)) 48)))
+          lc)))))
+
 (defun compile-pattern (pattern &key ignore-case (capture t))
   "Compile a PostgreSQL ARE string into an immutable, thread-safe COMPILED-PATTERN.
 IGNORE-CASE enables C-collation ASCII case folding unless overridden by embedded
@@ -88,13 +105,14 @@ falls outside pg-are's supported subset."
   (check-type pattern string)
   (let* ((source (coerce (copy-seq pattern) 'simple-string))
          (fixed (or (compile-literal-program source ignore-case)
+                    (compile-literal-choices-program source ignore-case)
                     (are-compile-fixed-program source ignore-case)))
          (boolean-plan (if fixed (cons fixed nil) (compile-plan source ignore-case nil)))
          (capture-plan
            (when capture
              ;; Reuse programs that already know how to extract a span.
              (if (typecase (car boolean-plan)
-                   ((or literal-program are-fixed-program are-backref) t)
+                   ((or literal-program literal-choices are-fixed-program are-backref) t)
                    (are-nfa (are-nfa-extractable-p (car boolean-plan)))
                    (are-wide-nfa (are-wide-nfa-extractable-p (car boolean-plan))))
                  boolean-plan
@@ -186,6 +204,11 @@ must use separate workspaces."
                             (literal-program-first program) (literal-program-last program)
                             (literal-program-fold program) (literal-program-anchored-start program)
                             (literal-program-anchored-end program) span poll))
+      (literal-choices
+       (multiple-value-bind (first last) (find-literal-choice program text 0 (length text) poll)
+         (when (and first span)
+           (setf (aref span 0) first (aref span 1) last))
+         (values (not (null first)) t)))
       (are-fixed-program (are-execute-fixed-program program text span poll))
       (are-nfa
        (values (if span
@@ -278,37 +301,41 @@ WORKSPACE, when supplied, must be created by MAKE-WORKSPACE for PATTERN with a
 capacity >= (LENGTH TEXT) and not currently in use."
   #+(and sbcl little-endian 64-bit)
   (when (and (not poll) (typep pattern 'compiled-pattern)
-             (typep text 'simple-base-string) (< (length text) 256))
+             (typep text 'simple-base-string))
     (let ((program (car (compiled-pattern-boolean-plan pattern))))
-      (cond
-        ((literal-program-p program)
-         (let ((short-plan (literal-program-short-plan program)))
-           (when short-plan
-             (check-workspace workspace pattern text)
-             (let ((probe *are-vector-probe-short-literal*))
-               (return-from match-p
-                 (if probe
-                     (funcall (the function probe) short-plan text 0 (length text))
-                     (are-short-literal-swar-search short-plan text 0 (length text))))))))
-        ((are-nfa-p program)
-         (let ((length (length text)))
-           (let ((probe (are-nfa-start-probe program)))
-             (when (and probe (not (are-start-probe-p probe text 0 length)))
+      (when (literal-choices-p program)
+        (check-workspace workspace pattern text)
+        (return-from match-p (not (null (find-literal-choice program text 0 (length text))))))
+      (when (< (length text) 256)
+        (cond
+          ((literal-program-p program)
+           (let ((short-plan (literal-program-short-plan program)))
+             (when short-plan
                (check-workspace workspace pattern text)
-               (return-from match-p nil)))
-           (let ((run (are-nfa-literal-run program)))
-             (cond
-               ((and (< length 128) run)
-                (check-workspace workspace pattern text)
-                (return-from match-p (not (null (are-match-literal-run run text)))))
-               ((and (not run) (are-nfa-dfa program))
-                (check-workspace workspace pattern text)
-                (return-from match-p (are-small-dfa-match-p program text)))))))
-        ((are-backref-p program)
-         (let ((delim (are-backref-delimited-repeat program)))
-           (when (and delim (are-delimited-reference-single-ascii-p delim))
-             (check-workspace workspace pattern text)
-             (return-from match-p (are-backref-match-single-ascii-delimited delim text))))))))
+               (let ((probe *are-vector-probe-short-literal*))
+                 (return-from match-p
+                   (if probe
+                       (funcall (the function probe) short-plan text 0 (length text))
+                       (are-short-literal-swar-search short-plan text 0 (length text))))))))
+          ((are-nfa-p program)
+           (let ((length (length text)))
+             (let ((probe (are-nfa-start-probe program)))
+               (when (and probe (not (are-start-probe-p probe text 0 length)))
+                 (check-workspace workspace pattern text)
+                 (return-from match-p nil)))
+             (let ((run (are-nfa-literal-run program)))
+               (cond
+                 ((and (< length 128) run)
+                  (check-workspace workspace pattern text)
+                  (return-from match-p (not (null (are-match-literal-run run text)))))
+                 ((and (not run) (are-nfa-dfa program))
+                  (check-workspace workspace pattern text)
+                  (return-from match-p (are-small-dfa-match-p program text)))))))
+          ((are-backref-p program)
+           (let ((delim (are-backref-delimited-repeat program)))
+             (when (and delim (are-delimited-reference-single-ascii-p delim))
+               (check-workspace workspace pattern text)
+               (return-from match-p (are-backref-match-single-ascii-delimited delim text)))))))))
   (run-pattern pattern text nil poll workspace))
 
 (defun match-span (pattern text &key poll workspace)
@@ -324,6 +351,10 @@ POLL and WORKSPACE follow the same contracts as MATCH-P."
     (let ((length (length text))
           (program (car (compiled-pattern-capture-plan pattern))))
       (cond
+        ((literal-choices-p program)
+         (check-workspace workspace pattern text)
+         (multiple-value-bind (first last) (find-literal-choice program text 0 length)
+           (return-from match-span (if first (values first last) (values nil nil)))))
         ((and (< length 256) (are-nfa-p program))
          (let ((probe (are-nfa-start-probe program)))
            (when (and probe (not (are-start-probe-p probe text 0 length)))
