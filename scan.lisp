@@ -28,7 +28,7 @@
       (walk tree))))
 
 (defun scan-program (tree fold lookarounds source)
-  (let ((program (are-build-nfa tree fold t lookarounds t)))
+  (let ((program (are-build-nfa tree fold (not (null (are-nfa-first-capture tree))) lookarounds t)))
     (or (when (or (are-wide-nfa-p program) (and program (are-nfa-extractable-p program)))
           program)
         (are-build-general-reference tree fold lookarounds (not (null lookarounds)) t t)
@@ -509,11 +509,25 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
             (%with-string-layout text
               (loop-pair)))))))
 
+(declaim (inline check-scan-output))
+
+(defun check-scan-output (starts ends count)
+  (declare (type fixnum count))
+  (unless (simple-vector-p starts)
+    (error 'type-error :datum starts :expected-type 'simple-vector))
+  (unless (simple-vector-p ends)
+    (error 'type-error :datum ends :expected-type 'simple-vector))
+  (when (eq starts ends)
+    (error "Capture starts and ends must use distinct vectors."))
+  (unless (and (>= (length starts) count) (>= (length ends) count))
+    (error "Capture output vectors must have room for ~D groups." count)))
+
 (defun make-scan-function (whole captures source &optional (min-width 0) req-lit req-lit-fold
                                                    req-char0 req-delta req-char1
-                                                   lazy-captures-fn lazy-capture-count)
+                                                   lazy-captures-fn lazy-capture-count into-p)
   (let ((whole-slice-safe (scan-whole-slice-safe-p whole))
         (start-probe (when (are-nfa-p whole) (are-nfa-start-probe whole)))
+        (whole-small-dfa (when (and (are-nfa-p whole) (are-nfa-dfa whole)) whole))
         ;; Single immutable publication cell (captures . captures-slice-safe) for thread-safe lazy init.
         (captures-cell (unless lazy-captures-fn (cons captures (scan-captures-slice-safe-p captures))))
         (minimum-width (max min-width
@@ -523,69 +537,100 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
                                (scan-capture-layout-count captures)
                                (length captures))))
         (captures-lock (when lazy-captures-fn (%make-lock "pg-are-captures"))))
-    (lambda (text start end)
-      (block make-scan-function-hit
-        (check-type text string)
-        (unless (<= 0 start end (length text))
-          (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
-        (when (and (>= (- end start) minimum-width)
-                   (or (not start-probe) (not (simple-string-p text))
-                       (are-start-probe-p start-probe text start end)))
-          (let* ((direct (and whole-slice-safe (simple-string-p text)))
-                 (subject (unless direct (scan-subject text start end))))
-            (when (and direct req-lit
-                       (not (scan-prefilter-find-folded-literal text start end req-lit req-lit-fold)))
-              (return-from make-scan-function-hit nil))
-            (when (and direct (not req-lit) req-char0
-                       (not (scan-prefilter-find-char-pair text start end req-char0 req-delta req-char1)))
-              (return-from make-scan-function-hit nil))
-            (let ((origins (make-array +are-nfa-states+ :element-type 'fixnum))
-                  (next-origins (make-array +are-nfa-states+ :element-type 'fixnum))
-                  (span (make-array 2 :element-type 'span-word)))
-              (declare (dynamic-extent origins next-origins span))
-              (flet ((extract (program subject)
-                       (multiple-value-bind (found handled) (run-scan-program program subject span)
-                         (unless handled (error 'unsupported-pattern :pattern source))
-                         found)))
-                (multiple-value-bind (match-start match-end)
-                    (if direct
-                        (run-scan-whole-slice whole text start end origins next-origins)
-                        (when (extract whole subject)
-                          (values (+ start (aref span 0)) (+ start (aref span 1)))))
-                  (when match-start
-                    (let ((cell (%ensure-cached captures-cell captures-lock
-                                  (let ((built (funcall lazy-captures-fn)))
-                                    (cons built (scan-captures-slice-safe-p built))))))
-                      ;; Delay a copy until a hit when whole matching was bounded
-                      ;; directly but capture extraction needs slice-local context.
-                      ;; OFFSET translates positions from that copy back to TEXT.
-                      (let* ((cap-plans (car cell))
-                             (direct-captures (and direct (cdr cell)))
-                             (subject (or subject (if direct-captures text (scan-subject text start end))))
-                             (offset (if direct-captures 0 start))
-                             (starts (if (plusp capture-count) (make-array capture-count :initial-element nil) #()))
-                             (ends (if (plusp capture-count) (make-array capture-count :initial-element nil) #())))
-                        (if (scan-capture-layout-p cap-plans)
-                            (run-scan-capture-layout cap-plans subject (- match-start offset)
-                                                     (- match-end offset) offset starts ends
-                                                     origins next-origins source)
-                            (loop for plan in cap-plans
-                                  for index from 0
-                                  for dissection = (scan-dissection plan)
-                                  do (cond ((consp plan)
-                                            (setf (svref starts index) (+ match-start (car plan))
-                                                  (svref ends index) (- match-end (cdr plan))))
-                                           (dissection
-                                            (multiple-value-bind (first last)
-                                                (scan-dissect plan dissection subject (- match-start offset)
-                                                              (- match-end offset) origins next-origins)
-                                              (when first
-                                                (setf (svref starts index) (+ offset first)
-                                                      (svref ends index) (+ offset last)))))
-                                           ((extract plan subject)
-                                            (setf (svref starts index) (+ offset (aref span 0))
-                                                  (svref ends index) (+ offset (aref span 1)))))))
-                        (values match-start match-end starts ends)))))))))))))
+    (declare (type fixnum minimum-width capture-count))
+    (flet ((run (text start end out-starts out-ends)
+             (declare (optimize (speed 3)))
+             (block make-scan-function-hit
+               (let ((base-p (typep text 'simple-base-string)))
+                 (if base-p
+                     (let ((len (length (the simple-base-string text))))
+                       (declare (type fixnum len))
+                       (unless (and (typep start 'fixnum) (typep end 'fixnum)
+                                    (<= 0 (the fixnum start) (the fixnum end) len))
+                         (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end len)))
+                     (progn
+                       (check-type text string)
+                       (unless (<= 0 start end (length text))
+                         (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))))
+                 (when out-starts (check-scan-output out-starts out-ends capture-count))
+                 (let ((start (the fixnum start)) (end (the fixnum end)))
+                   (declare (type fixnum start end))
+                   (when (and (>= (the fixnum (- end start)) minimum-width)
+                              (or (not start-probe) (not (or base-p (simple-string-p text)))
+                                  (are-start-probe-p start-probe text start end)))
+                     (let* ((direct (and whole-slice-safe (or base-p (simple-string-p text))))
+                            (subject (unless direct (scan-subject text start end))))
+                       (when (and whole-small-dfa direct base-p
+                                  (zerop start) (= end (length (the simple-base-string text))) (< end 256))
+                         (unless (are-small-dfa-match-p whole-small-dfa text)
+                           (return-from make-scan-function-hit nil)))
+                       (when (and direct req-lit
+                                  (not (and whole-small-dfa base-p (zerop start) (< end 256)))
+                                  (not (scan-prefilter-find-folded-literal text start end req-lit req-lit-fold)))
+                         (return-from make-scan-function-hit nil))
+                       (when (and direct (not req-lit) req-char0
+                                  (not (and whole-small-dfa base-p (zerop start) (< end 256)))
+                                  (not (scan-prefilter-find-char-pair text start end req-char0 req-delta req-char1)))
+                         (return-from make-scan-function-hit nil))
+                       (let ((origins (make-array +are-nfa-states+ :element-type 'fixnum))
+                             (next-origins (make-array +are-nfa-states+ :element-type 'fixnum))
+                             (span (make-array 2 :element-type 'span-word)))
+                         (declare (dynamic-extent origins next-origins span))
+                         (flet ((extract (program subject)
+                                  (multiple-value-bind (found handled) (run-scan-program program subject span)
+                                    (unless handled (error 'unsupported-pattern :pattern source))
+                                    found)))
+                           (multiple-value-bind (match-start match-end)
+                               (if direct
+                                   (run-scan-whole-slice whole text start end origins next-origins)
+                                   (when (extract whole subject)
+                                     (values (+ start (aref span 0)) (+ start (aref span 1)))))
+                             (when match-start
+                               (let ((cell (%ensure-cached captures-cell captures-lock
+                                             (let ((built (funcall lazy-captures-fn)))
+                                               (cons built (scan-captures-slice-safe-p built))))))
+                                 (let* ((cap-plans (car cell))
+                                        (direct-captures (and direct (cdr cell)))
+                                        (subject (or subject (if direct-captures text (scan-subject text start end))))
+                                        (offset (if direct-captures 0 start))
+                                        (starts (cond (out-starts
+                                                       (dotimes (i capture-count) (setf (svref out-starts i) nil))
+                                                       out-starts)
+                                                      ((plusp capture-count) (make-array capture-count :initial-element nil))
+                                                      (t #())))
+                                        (ends (cond (out-ends
+                                                     (dotimes (i capture-count) (setf (svref out-ends i) nil))
+                                                     out-ends)
+                                                    ((plusp capture-count) (make-array capture-count :initial-element nil))
+                                                    (t #()))))
+                                   (if (scan-capture-layout-p cap-plans)
+                                       (run-scan-capture-layout cap-plans subject (- match-start offset)
+                                                                (- match-end offset) offset starts ends
+                                                                origins next-origins source)
+                                       (loop for plan in cap-plans
+                                             for index from 0
+                                             for dissection = (scan-dissection plan)
+                                             do (cond ((consp plan)
+                                                       (setf (svref starts index) (+ match-start (car plan))
+                                                             (svref ends index) (- match-end (cdr plan))))
+                                                      (dissection
+                                                       (multiple-value-bind (first last)
+                                                           (scan-dissect plan dissection subject (- match-start offset)
+                                                                         (- match-end offset) origins next-origins)
+                                                         (when first
+                                                           (setf (svref starts index) (+ offset first)
+                                                                 (svref ends index) (+ offset last)))))
+                                                      ((extract plan subject)
+                                                       (setf (svref starts index) (+ offset (aref span 0))
+                                                             (svref ends index) (+ offset (aref span 1)))))))
+                                   (if out-starts
+                                       (values match-start match-end capture-count)
+                                       (values match-start match-end starts ends)))))))))))))))
+      (declare (inline run))
+      (values (lambda (text start end) (run text start end nil nil))
+              (when into-p
+                (lambda (text start end starts ends)
+                  (run text start end starts ends)))))))
 
 (defstruct branch-lazy-dfa
   (branch-count 0 :type fixnum :read-only t)
@@ -945,9 +990,10 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
   (classes #() :type simple-vector :read-only t)
   (capture-count 0 :type fixnum :read-only t)
   (min-width 0 :type fixnum :read-only t)
-  (has-splits-p nil :read-only t))
+  (has-splits-p nil :read-only t)
+  (fold-p nil :read-only t))
 
-(defun direct-vm-class-masks (class-spec)
+(defun direct-vm-class-masks (class-spec &optional fold)
   "Precompute 128-bit ASCII bitmasks and non-ASCII fallback flag for (:CLASS neg ranges)."
   (let ((neg (second class-spec))
         (ranges (third class-spec))
@@ -964,6 +1010,9 @@ or (VALUES NIL -1 NIL) if non-ASCII or DFA cache overflow requires NFA fallback.
                      do (if (< c 64)
                             (setf lo (logior lo (ash 1 c)))
                             (setf hi (logior hi (ash 1 (- c 64))))))))
+    (when fold
+      (let ((letters (logior (ldb (byte 26 1) hi) (ldb (byte 26 33) hi))))
+        (setf hi (logior hi (ash letters 1) (ash letters 33)))))
     (when neg
       (setf lo (logxor lo #xffffffffffffffff)
             hi (logxor hi #xffffffffffffffff))
@@ -1254,7 +1303,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                      (eq :negated (second (second tail))))
             (values (logior first (ash second 8) (ash close 16)) (third tail))))))))
 
-(defun compile-direct-vm (body-nodes capture-count &optional require-eos)
+(defun compile-direct-vm (body-nodes capture-count &optional require-eos fold)
   "Compile a list of AST nodes BODY-NODES into a DIRECT-VM, or NIL if ineligible."
   (when (> capture-count 32) (return-from compile-direct-vm nil))
   (unless (direct-vm-eligible-seq-p body-nodes)
@@ -1282,7 +1331,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                  (when a2 (setf (aref insts (+ base 2)) a2))
                  (when a3 (setf (aref insts (+ base 3)) a3))))
              (intern-class (class-spec)
-               (multiple-value-bind (lo hi na non-ascii-ranges) (direct-vm-class-masks class-spec)
+               (multiple-value-bind (lo hi na non-ascii-ranges) (direct-vm-class-masks class-spec fold)
                  (let ((id (fill-pointer c-raw)))
                    (vector-push-extend lo c-lo)
                    (vector-push-extend hi c-hi)
@@ -1307,23 +1356,28 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                           (eql (third node) 0) (eql (fourth node) 1))
                  (are-leading-exact-code (second node))))
              (emit-prefix-repeat (node rest-nodes)
-               (when (and (consp node) (eq (first node) :repeat) rest-nodes
-                          (null (fourth node)) (<= (third node) 1)
-                          (not (eq (fifth node) :shorter)))
-                 (let ((class (second node)))
-                   (when (and (consp class) (eq (first class) :class))
-                     (let ((optional (optional-code (first rest-nodes)))
-                           (following (and (rest rest-nodes) (are-leading-exact-code (second rest-nodes)))))
-                       (when (or (and optional following
-                                      (not (direct-vm-class-accepts-code-p class optional))
-                                      (not (direct-vm-class-accepts-code-p class following)))
-                                 (multiple-value-bind (tlo thi) (direct-vm-tail-ascii-mask rest-nodes)
-                                   (and tlo (direct-vm-single-char-disjoint-from-mask-p class tlo thi))))
-                         (multiple-value-bind (excl except-nl) (direct-vm-single-excluded-char class)
-                           (if excl
-                               (emit +vm-not-char-run+ excl (third node) except-nl)
-                               (emit +vm-class-run+ (intern-class class) (third node))))
-                         t))))))
+               (let* ((cap-p (and (consp node) (eq (first node) :capture)))
+                      (target (if cap-p (are-nfa-unwrap-singleton-sequences (second node)) node)))
+                 (when (and (consp target) (eq (first target) :repeat) rest-nodes
+                            (null (fourth target)) (<= (third target) 1)
+                            (not (eq (fifth target) :shorter)))
+                   (let ((class (second target)))
+                     (when (and (consp class) (eq (first class) :class))
+                       (let ((optional (optional-code (first rest-nodes)))
+                             (following (and (rest rest-nodes) (are-leading-exact-code (second rest-nodes)))))
+                         (when (or (and optional following
+                                        (not (direct-vm-class-accepts-code-p class optional))
+                                        (not (direct-vm-class-accepts-code-p class following)))
+                                   (multiple-value-bind (tlo thi) (direct-vm-tail-ascii-mask rest-nodes)
+                                     (and tlo (direct-vm-single-char-disjoint-from-mask-p class tlo thi))))
+                           (let ((cap (when cap-p (prog1 next-cap (incf next-cap)))))
+                             (when cap (emit +vm-save-start+ cap))
+                             (multiple-value-bind (excl except-nl) (direct-vm-single-excluded-char class)
+                               (if excl
+                                   (emit +vm-not-char-run+ excl (third target) except-nl)
+                                   (emit +vm-class-run+ (intern-class class) (third target))))
+                             (when cap (emit +vm-save-end+ cap)))
+                           t)))))))
              (emit-optional (node rest-nodes)
                (let ((optional (optional-code node))
                      (following (are-leading-exact-code (first rest-nodes))))
@@ -1340,7 +1394,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                        for delim = (if rest-tail
                                        (next-delim rest-tail)
                                        outer-delim)
-                       do (when anchored-tail
+                       do (when (and anchored-tail (not fold))
                             (multiple-value-bind (delimiters minimum)
                                 (direct-vm-dot-tail n rest-tail)
                               (when delimiters
@@ -1349,7 +1403,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                                 (return))))
                           ;; Fuse (:CAPTURE (class-run)) followed by disjoint literal delim
                           (let ((fused nil))
-                            (when (and (consp n) (eq (first n) :capture)
+                            (when (and (not fold) (consp n) (eq (first n) :capture)
                                        rest-tail
                                        (typep (first rest-tail) '(integer 0 (#.char-code-limit))))
                               (let* ((d (first rest-tail))
@@ -1373,8 +1427,9 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                             (if fused
                                 (setf tail (rest rest-tail))
                                 (progn
-                                  (unless (or (emit-prefix-repeat n rest-tail)
-                                              (emit-optional n rest-tail))
+                                  (unless (and (not fold)
+                                               (or (emit-prefix-repeat n rest-tail)
+                                                   (emit-optional n rest-tail)))
                                     (emit-node n delim))
                                   (setf tail rest-tail)))))))
              (emit-node (n delim)
@@ -1413,26 +1468,29 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                       (when (and (eql min max) (consp body) (eq (first body) :class) (> min 1))
                         (emit +vm-class-exact+ (intern-class body) min)
                         (return-from emit-node))
-                      ;; Fast path 2: deterministic [^c]* / [^c]+ / [^c]*? followed by c or :EOS
+                      ;; Fast path 2: deterministic [^c]* / [^c]+ / [^c]*? followed by c, :EOS, or greedy :END
                       (when (and (null max) (<= min 1) (consp body) (eq (first body) :class))
-                        (multiple-value-bind (excl except-nl) (direct-vm-single-excluded-char body)
-                          (when (and excl (or (eql d0 excl) (eq d0 :eos)))
-                            (emit +vm-not-char-run+ excl min except-nl)
-                            (return-from emit-node)))
-                        ;; Fast path 3: deterministic class* / class+ followed by disjoint literal or :EOS
+                        (unless fold
+                          (multiple-value-bind (excl except-nl) (direct-vm-single-excluded-char body)
+                            (when (and excl (or (eql d0 excl) (eq d0 :eos)
+                                                (and (eq d0 :end) (not (eq pref :shorter)))))
+                              (emit +vm-not-char-run+ excl min except-nl)
+                              (return-from emit-node))))
+                        ;; Fast path 3: deterministic class* / class+ followed by disjoint literal, :EOS, or :END
                         (when (and (not (eq pref :shorter))
-                                   (or (eq d0 :eos)
-                                       (and (integerp d0) (not (direct-vm-class-accepts-code-p body d0)))))
+                                   (or (eq d0 :eos) (eq d0 :end)
+                                       (and (not fold) (integerp d0)
+                                            (not (direct-vm-class-accepts-code-p body d0)))))
                           (emit +vm-class-run+ (intern-class body) min)
                           (return-from emit-node)))
                       ;; Fast path 4: lazy atom*? followed by 2 literal chars (e.g. .*? followed by " {")
-                      (when (and (null max) (zerop min) (eq pref :shorter)
+                      (when (and (not fold) (null max) (zerop min) (eq pref :shorter)
                                  (typep body '(unsigned-byte 32)) (>= body +are-dot+)
                                  (consp delim))
                         (emit +vm-lazy-until-2char+ body (car delim) (cdr delim))
                         (return-from emit-node))
                       ;; Fast path 5: lazy atom*? followed by 1 literal char
-                      (when (and (null max) (zerop min) (eq pref :shorter)
+                      (when (and (not fold) (null max) (zerop min) (eq pref :shorter)
                                  (typep body '(unsigned-byte 32)) (>= body +are-dot+)
                                  (integerp d0))
                         (let ((idx (emit +vm-lazy-until-char+ body d0 0)))
@@ -1474,7 +1532,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                                 (if (eq pref :shorter)
                                     (patch (car pair) exit-pc (cdr pair))
                                     (patch (car pair) (cdr pair) exit-pc))))))))))))))
-      (emit-seq body-nodes (if require-eos :eos nil) require-eos)
+      (emit-seq body-nodes (if require-eos :eos :end) require-eos)
       (when require-eos (emit +vm-eos+))
       (emit +vm-match+)
       (let ((has-splits nil))
@@ -1490,7 +1548,8 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
          :classes (copy-seq c-raw)
          :capture-count capture-count
          :min-width (scan-tree-minimum-width-seq body-nodes)
-         :has-splits-p has-splits)))))
+         :has-splits-p has-splits
+         :fold-p (and fold t))))))
 
 #+(and little-endian 64-bit sb-unicode)
 (defun direct-vm-rfind-ascii-byte (text start end code)
@@ -1642,11 +1701,12 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
          (class-na (direct-vm-class-non-ascii vm))
          (classes (direct-vm-classes vm))
          (cap-count (direct-vm-capture-count vm))
+         (fold (direct-vm-fold-p vm))
          (cap-starts (make-array 32 :element-type 'fixnum))
          (cap-ends (make-array 32 :element-type 'fixnum))
          (pc 0)
          (pos start))
-    (declare (ignorable code class-lo class-hi class-na classes cap-count cap-starts cap-ends pc pos)
+    (declare (ignorable code class-lo class-hi class-na classes cap-count fold cap-starts cap-ends pc pos)
              (dynamic-extent cap-starts cap-ends)
              (type (simple-array (unsigned-byte 32) (*)) code)
              (type (simple-array (unsigned-byte 64) (*)) class-lo class-hi)
@@ -1671,8 +1731,13 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                         (#.+vm-eos+
                          (if (= pos end) (incf pc) (return-from run-direct-vm-det (values nil nil nil))))
                         (#.+vm-lit+
-                         (if (and (< pos end) (= (char-code (char text pos)) a1))
-                             (progn (incf pos) (incf pc))
+                         (if (< pos end)
+                             (let ((c (char-code (char text pos))))
+                               (declare (type (unsigned-byte 32) c))
+                               (when (and fold (<= 65 c 90)) (incf c 32))
+                               (if (= c a1)
+                                   (progn (incf pos) (incf pc))
+                                   (return-from run-direct-vm-det (values nil nil nil))))
                              (return-from run-direct-vm-det (values nil nil nil))))
                         (#.+vm-atom+
                          (if (and (< pos end) (are-fixed-atom-p a1 (char-code (char text pos))))
@@ -1758,8 +1823,11 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                          (setf (aref cap-ends a1) pos)
                          (incf pc))
                         (#.+vm-if-char+
-                         (if (and (< pos end) (= (char-code (char text pos)) a1))
-                             (incf pc)
+                         (if (< pos end)
+                             (let ((c (char-code (char text pos))))
+                               (declare (type (unsigned-byte 32) c))
+                               (when (and fold (<= 65 c 90)) (incf c 32))
+                               (if (= c a1) (incf pc) (setf pc a2)))
                              (setf pc a2)))
                         (#.+vm-jump+
                          (setf pc a1))
@@ -1782,6 +1850,7 @@ Returns (VALUES T STARTS ENDS MATCH-END), (VALUES NIL NIL NIL), or (VALUES :FALL
          (class-na (direct-vm-class-non-ascii vm))
          (classes (direct-vm-classes vm))
          (cap-count (direct-vm-capture-count vm))
+         (fold (direct-vm-fold-p vm))
          (vec-char-probe *are-vector-probe-char*)
          (bt-pc (make-array 32 :element-type 'fixnum))
          (bt-pos (make-array 32 :element-type 'fixnum))
@@ -1795,7 +1864,7 @@ Returns (VALUES T STARTS ENDS MATCH-END), (VALUES NIL NIL NIL), or (VALUES :FALL
          (steps (the fixnum (+ 256 (the fixnum (ash (the fixnum (- end start)) 3)))))
          (pc 0)
          (pos start))
-    (declare (ignorable code class-lo class-hi class-na classes cap-count vec-char-probe
+    (declare (ignorable code class-lo class-hi class-na classes cap-count fold vec-char-probe
                         bt-pc bt-pos bt-undo undo-slot undo-val cap-starts cap-ends
                         bt-depth undo-depth steps pc pos)
              (dynamic-extent bt-pc bt-pos bt-undo undo-slot undo-val cap-starts cap-ends)
@@ -1823,8 +1892,13 @@ Returns (VALUES T STARTS ENDS MATCH-END), (VALUES NIL NIL NIL), or (VALUES :FALL
                          (#.+vm-eos+
                           (if (= pos end) (incf pc) (go fail-step)))
                          (#.+vm-lit+
-                          (if (and (< pos end) (= (char-code (char text pos)) a1))
-                              (progn (incf pos) (incf pc))
+                          (if (< pos end)
+                              (let ((c (char-code (char text pos))))
+                                (declare (type (unsigned-byte 32) c))
+                                (when (and fold (<= 65 c 90)) (incf c 32))
+                                (if (= c a1)
+                                    (progn (incf pos) (incf pc))
+                                    (go fail-step)))
                               (go fail-step)))
                          (#.+vm-atom+
                           (if (and (< pos end) (are-fixed-atom-p a1 (char-code (char text pos))))
@@ -2041,8 +2115,13 @@ Returns (VALUES T STARTS ENDS MATCH-END), (VALUES NIL NIL NIL), or (VALUES :FALL
                             (incf bt-depth)
                             (setf pc a1)))
                          (#.+vm-if-char+
-                          (if (and (< pos end) (= (char-code (char text pos)) a1))
-                              (incf pc)
+                          (if (< pos end)
+                              (let ((c (char-code (char text pos))))
+                                (declare (type (unsigned-byte 32) c))
+                                (when (and fold (<= 65 c 90)) (incf c 32))
+                                (if (= c a1)
+                                    (incf pc)
+                                    (setf pc (aref code (the fixnum (+ base 2))))))
                               (setf pc (aref code (the fixnum (+ base 2))))))
                          (#.+vm-jump+
                           (setf pc a1))
@@ -2163,19 +2242,6 @@ Returns (VALUES T STARTS ENDS MATCH-END), (VALUES NIL NIL NIL), or (VALUES :FALL
             (values start end count)
             (values start end output-starts output-ends))))))
 
-(declaim (inline check-scan-output))
-
-(defun check-scan-output (starts ends count)
-  (declare (type fixnum count))
-  (unless (simple-vector-p starts)
-    (error 'type-error :datum starts :expected-type 'simple-vector))
-  (unless (simple-vector-p ends)
-    (error 'type-error :datum ends :expected-type 'simple-vector))
-  (when (eq starts ends)
-    (error "Capture starts and ends must use distinct vectors."))
-  (unless (and (>= (length starts) count) (>= (length ends) count))
-    (error "Capture output vectors must have room for ~D groups." count)))
-
 (defun copy-scan-captures (scanner text start end count starts ends)
   (multiple-value-bind (first last capture-starts capture-ends)
       (funcall scanner text start end)
@@ -2233,20 +2299,20 @@ Returns (VALUES T STARTS ENDS MATCH-END), (VALUES NIL NIL NIL), or (VALUES :FALL
       (let ((ready (%ensure-cached scanner lock (funcall build))))
         (funcall ready text start end)))))
 
-(defun make-anchored-vm-scanner (vm start-probe tree count source &optional into-p)
+(defun make-anchored-vm-scanner (vm start-probe tree count source &optional into-p fold)
   (let* ((min-width (direct-vm-min-width vm))
          (has-splits (direct-vm-has-splits-p vm))
          (fallback
            (when has-splits
              (let* ((whole-tree (if (zerop count) tree (select-capture-in-tree tree 0)))
-                    (fast-ok (and (<= (are-nfa-build-steps whole-tree nil) +are-compile-work-limit+)
+                    (fast-ok (and (<= (are-nfa-build-steps whole-tree fold) +are-compile-work-limit+)
                                   (loop for index from 1 to count
-                                        always (scan-capture-plan-fast-p tree index nil))))
+                                        always (scan-capture-plan-fast-p tree index fold))))
                     (build (lambda ()
-                             (let ((whole (scan-program whole-tree nil nil source)))
+                             (let ((whole (scan-program whole-tree fold nil source)))
                                (make-scan-function
                                 whole
-                                (scan-capture-plans tree nil nil source count fast-ok)
+                                (scan-capture-plans tree fold nil source count fast-ok)
                                 source)))))
                (if fast-ok
                    (make-lazy-scan-fallback build)
@@ -2345,32 +2411,77 @@ Returns (VALUES T STARTS ENDS MATCH-END), (VALUES NIL NIL NIL), or (VALUES :FALL
                            ((eq status :fallback)
                             (copy-scan-captures fallback text start end count starts ends)))))))))))))))
 
+(defun direct-vm-trailing-subset-split-p (middle fold)
+  "Return T when MIDDLE ends with greedy CLASS1* followed by greedy CLASS2+
+(optionally captured) where CLASS1 is a subset of CLASS2, and the prefix
+before CLASS1* is split-free (so the greedy VM always reaches the unique
+maximal leftmost-longest match end)."
+  (let* ((flat (labels ((flatten (nodes)
+                          (loop for n in nodes
+                                append (if (and (consp n) (eq (first n) :sequence))
+                                           (flatten (rest n))
+                                           (list n)))))
+                 (flatten middle)))
+         (len (length flat)))
+    (when (>= len 2)
+      (let* ((last-node (nth (1- len) flat))
+             (prev-node (nth (- len 2) flat))
+             (prefix (subseq flat 0 (- len 2)))
+             (tail-rep (if (and (consp last-node) (eq (first last-node) :capture))
+                           (are-nfa-unwrap-singleton-sequences (second last-node))
+                           last-node)))
+        (when (and (consp prev-node) (eq (first prev-node) :repeat)
+                   (eql (third prev-node) 0) (null (fourth prev-node))
+                   (not (eq (fifth prev-node) :shorter))
+                   (consp (second prev-node)) (eq (first (second prev-node)) :class)
+                   (consp tail-rep) (eq (first tail-rep) :repeat)
+                   (eql (third tail-rep) 1) (null (fourth tail-rep))
+                   (not (eq (fifth tail-rep) :shorter))
+                   (consp (second tail-rep)) (eq (first (second tail-rep)) :class))
+          (multiple-value-bind (lo1 hi1 na1 nar1) (direct-vm-class-masks (second prev-node) fold)
+            (multiple-value-bind (lo2 hi2 na2 nar2) (direct-vm-class-masks (second tail-rep) fold)
+              (when (and (not nar1) (not nar2)
+                         (zerop (logandc2 lo1 lo2))
+                         (zerop (logandc2 hi1 hi2))
+                         (<= na1 na2))
+                ;; Prefix before CLASS1* must itself be deterministic (exact literals/atoms/classes).
+                (every (lambda (n)
+                         (or (typep n '(integer 0 (#.char-code-limit)))
+                             (typep n '(unsigned-byte 32))
+                             (and (consp n) (eq (first n) :class))))
+                       prefix)))))))))
+
 (defun scan-try-anchored-direct (resolved fold lookarounds newline-anchor count source into-p)
   "Compile an anchored direct scanner when the VM can select the complete match."
-  (when (and (not fold) (null lookarounds) (not newline-anchor) (<= count 32))
+  (when (and (null lookarounds) (not newline-anchor) (<= count 32))
     (let ((tree (are-nfa-unwrap-singleton-sequences resolved)))
       (when (and (consp tree) (eq (first tree) :sequence) (eq (second tree) :bos) (cddr tree))
         (let* ((require-eos (eq (car (last tree)) :eos))
                (middle (if require-eos (butlast (cddr tree)) (cddr tree)))
-               (vm (compile-direct-vm middle count require-eos)))
-          ;; A prefix can stop before END only when the VM has one possible path.
-          (when (and vm (or require-eos (not (direct-vm-has-splits-p vm))))
+               (vm (compile-direct-vm middle count require-eos fold)))
+          ;; A prefix can stop before END only when the VM has one possible path
+          ;; (or ends in a greedy CLASS1* CLASS2+ with CLASS1 subset of CLASS2).
+          (when (and vm (or require-eos
+                            (not (direct-vm-has-splits-p vm))
+                            (direct-vm-trailing-subset-split-p middle fold)))
             (multiple-value-bind (separator field-count checks accept)
-                (when require-eos (compile-captured-fields middle))
+                (when (and require-eos (not fold)) (compile-captured-fields middle))
               (if separator
-                  (let ((scanner (make-anchored-vm-scanner vm (are-compile-start-probe tree nil)
-                                                           resolved count source)))
+                  (let ((scanner (make-anchored-vm-scanner vm (are-compile-start-probe tree fold)
+                                                           resolved count source nil fold)))
                     (make-captured-fields-scanner separator field-count checks accept scanner into-p))
-                  (make-anchored-vm-scanner vm (are-compile-start-probe tree nil)
-                                            resolved count source into-p)))))))))
+                  (make-anchored-vm-scanner vm (are-compile-start-probe tree fold)
+                                            resolved count source into-p fold)))))))))
 
 (defun make-direct-capture-scan-function (whole vm resolved fold count source min-width
-                                          req-lit req-lit-fold req-char0 req-delta req-char1)
+                                          req-lit req-lit-fold req-char0 req-delta req-char1
+                                          &optional into-p)
   "Scanner using WHOLE for match span selection and VM for single-pass capture dissection,
 with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack budget."
   (declare (optimize (speed 3)))
   (let ((whole-slice-safe (scan-whole-slice-safe-p whole))
         (start-probe (when (are-nfa-p whole) (are-nfa-start-probe whole)))
+        (whole-small-dfa (when (and (are-nfa-p whole) (are-nfa-dfa whole)) whole))
         (req-first (when (and req-lit req-lit-fold (plusp (length req-lit)))
                      (let ((char (char req-lit 0)))
                        (when (and (typep char 'base-char)
@@ -2389,52 +2500,75 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
             (if fast-ok
                 (make-lazy-scan-fallback build)
                 (funcall build)))))
-    (lambda (text start end)
-      (block hit
-        (check-type text string)
-        (unless (<= 0 start end (length text))
-          (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
-        (when (and (>= (- end start) minimum-width)
-                   (or (not start-probe) (not (simple-string-p text))
-                       (are-start-probe-p start-probe text start end)))
-          (let* ((direct (and whole-slice-safe (simple-string-p text)))
-                 (subject (unless direct (scan-subject text start end))))
-            (when (and direct req-lit)
-              (let ((candidate (cond ((not req-first) start)
-                                     ((typep text 'simple-base-string)
-                                      (are-byte-position req-first text start end))
-                                     (t (position req-first text :start start :end end)))))
-                (unless (and candidate
-                             (scan-prefilter-find-folded-literal text candidate end req-lit req-lit-fold))
-                  (return-from hit nil))))
-            (when (and direct (not req-lit) req-char0
-                       (not (scan-prefilter-find-char-pair text start end req-char0 req-delta req-char1)))
-              (return-from hit nil))
-            (let ((origins (make-array +are-nfa-states+ :element-type 'fixnum))
-                  (next-origins (make-array +are-nfa-states+ :element-type 'fixnum))
-                  (span (make-array 2 :element-type 'span-word)))
-              (declare (dynamic-extent origins next-origins span))
-              (multiple-value-bind (match-start match-end)
-                  (if direct
-                      (run-scan-whole-slice whole text start end origins next-origins)
-                      (multiple-value-bind (found handled) (run-scan-program whole subject span)
-                        (unless handled (error 'unsupported-pattern :pattern source))
-                        (when found (values (+ start (aref span 0)) (+ start (aref span 1))))))
-                (when match-start
-                  (let* ((subj (or subject text))
-                         (offset (if direct 0 start)))
-                    (multiple-value-bind (status starts ends)
-                        (run-direct-vm vm subj (- match-start offset) (- match-end offset))
-                      (cond
-                        ((eq status t)
-                         (when (plusp offset)
-                           (dotimes (i (length starts))
-                             (when (svref starts i)
-                               (incf (svref starts i) offset)
-                               (incf (svref ends i) offset))))
-                         (values match-start match-end starts ends))
-                        (t
-                         (funcall fallback text start end))))))))))))))
+    (declare (type fixnum minimum-width count))
+    (flet ((run (text start end out-starts out-ends)
+             (declare (optimize (speed 3)))
+             (block hit
+               (let ((base-p (typep text 'simple-base-string)))
+                 (if base-p
+                     (let ((len (length (the simple-base-string text))))
+                       (declare (type fixnum len))
+                       (unless (and (typep start 'fixnum) (typep end 'fixnum)
+                                    (<= 0 (the fixnum start) (the fixnum end) len))
+                         (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end len)))
+                     (progn
+                       (check-type text string)
+                       (unless (<= 0 start end (length text))
+                         (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))))
+                 (when out-starts (check-scan-output out-starts out-ends count))
+                 (let ((start (the fixnum start)) (end (the fixnum end)))
+                   (declare (type fixnum start end))
+                   (when (and (>= (the fixnum (- end start)) minimum-width)
+                              (or (not start-probe) (not (or base-p (simple-string-p text)))
+                                  (are-start-probe-p start-probe text start end)))
+                     (let* ((direct (and whole-slice-safe (or base-p (simple-string-p text))))
+                            (subject (unless direct (scan-subject text start end))))
+                       (when (and whole-small-dfa direct base-p
+                                  (zerop start) (= end (length (the simple-base-string text))) (< end 256))
+                         (unless (are-small-dfa-match-p whole-small-dfa text)
+                           (return-from hit nil)))
+                       (when (and direct req-lit (not (and whole-small-dfa base-p (zerop start) (< end 256))))
+                         (let ((candidate (cond ((not req-first) start)
+                                                (base-p
+                                                 (are-byte-position req-first text start end))
+                                                (t (position req-first text :start start :end end)))))
+                           (unless (and candidate
+                                        (scan-prefilter-find-folded-literal text candidate end req-lit req-lit-fold))
+                             (return-from hit nil))))
+                       (when (and direct (not req-lit) req-char0
+                                  (not (and whole-small-dfa base-p (zerop start) (< end 256)))
+                                  (not (scan-prefilter-find-char-pair text start end req-char0 req-delta req-char1)))
+                         (return-from hit nil))
+                       (let ((origins (make-array +are-nfa-states+ :element-type 'fixnum))
+                             (next-origins (make-array +are-nfa-states+ :element-type 'fixnum))
+                             (span (make-array 2 :element-type 'span-word)))
+                         (declare (dynamic-extent origins next-origins span))
+                         (multiple-value-bind (match-start match-end)
+                             (if direct
+                                 (run-scan-whole-slice whole text start end origins next-origins)
+                                 (multiple-value-bind (found handled) (run-scan-program whole subject span)
+                                   (unless handled (error 'unsupported-pattern :pattern source))
+                                   (when found (values (+ start (aref span 0)) (+ start (aref span 1))))))
+                           (when match-start
+                             (let* ((subj (or subject text))
+                                    (offset (if direct 0 start)))
+                               (multiple-value-bind (status starts ends)
+                                   (run-direct-vm vm subj (- match-start offset) (- match-end offset)
+                                                  out-starts out-ends offset)
+                                 (cond
+                                   ((eq status t)
+                                    (if out-starts
+                                        (values match-start match-end count)
+                                        (values match-start match-end starts ends)))
+                                   (t
+                                    (if out-starts
+                                        (copy-scan-captures fallback text start end count out-starts out-ends)
+                                        (funcall fallback text start end))))))))))))))))
+      (declare (inline run))
+      (values (lambda (text start end) (run text start end nil nil))
+              (when into-p
+                (lambda (text start end starts ends)
+                  (run text start end starts ends)))))))
 
 (defun scan-try-range-repeat (resolved fold lookarounds count)
   "Recognize a bare bounded/unbounded greedy repeat of a single ASCII range
@@ -2695,28 +2829,48 @@ such as (?:[A-Z][a-z]+\\s*){10,100}, and return an AVX2-prefiltered linear-time 
                                        (make-scan-function whole trims source min-width req-lit req-lit-fold
                                                            req-c0 req-d req-c1))))
                                  (let ((direct-cap-vm
-                                         (when (and (plusp count) (not fold) (null lookarounds)
+                                         (when (and (plusp count) (null lookarounds)
                                                     (not newline-anchor) (<= count 32))
-                                           (compile-direct-vm (list resolved) count t))))
+                                           (let* ((unwrapped (are-nfa-unwrap-singleton-sequences resolved))
+                                                  (vm-nodes
+                                                    (if (and (consp unwrapped) (eq (first unwrapped) :sequence))
+                                                        (let* ((items (rest unwrapped))
+                                                               (items (if (eq (first items) :bos) (rest items) items))
+                                                               (items (if (eq (car (last items)) :eos) (butlast items) items)))
+                                                          items)
+                                                        (list unwrapped))))
+                                             (when vm-nodes
+                                               (compile-direct-vm vm-nodes count t fold))))))
                                    (when direct-cap-vm
-                                     (make-direct-capture-scan-function
-                                      whole direct-cap-vm resolved fold count source min-width
-                                      req-lit req-lit-fold req-c0 req-d req-c1)))
-                                 (if (and (are-wide-nfa-p whole) (> count 1) (null lookarounds)
+                                     (multiple-value-bind (scanner into)
+                                         (make-direct-capture-scan-function
+                                          whole direct-cap-vm resolved fold count source min-width
+                                          req-lit req-lit-fold req-c0 req-d req-c1 into-p)
+                                       (setf direct-into into)
+                                       scanner)))
+                                 (if (and (or (are-nfa-p whole) (are-wide-nfa-p whole))
+                                          (> count 1) (null lookarounds)
                                           ;; Only defer capture plan compilation when every capture is
                                           ;; guaranteed to compile within the work limit via trim or NFA capture-plan,
                                           ;; preserving create-scanner's compile-time unsupported-pattern contract.
                                           (loop for index from 1 to count
                                                 always (scan-capture-plan-fast-p resolved index fold)))
-                                     (make-scan-function
-                                      whole nil source min-width req-lit req-lit-fold req-c0 req-d req-c1
-                                      (lambda ()
-                                        (scan-capture-plans resolved fold nil source count t))
-                                      count)
-                                     (make-scan-function
-                                      whole
-                                      (scan-capture-plans resolved fold lookarounds source count)
-                                      source min-width req-lit req-lit-fold req-c0 req-d req-c1))))))))
+                                     (multiple-value-bind (scanner into)
+                                         (make-scan-function
+                                          whole nil source min-width req-lit req-lit-fold req-c0 req-d req-c1
+                                          (lambda ()
+                                            (scan-capture-plans resolved fold nil source count t))
+                                          count into-p)
+                                       (setf direct-into into)
+                                       scanner)
+                                     (multiple-value-bind (scanner into)
+                                         (make-scan-function
+                                          whole
+                                          (scan-capture-plans resolved fold lookarounds source count)
+                                          source min-width req-lit req-lit-fold req-c0 req-d req-c1
+                                          nil nil into-p)
+                                       (setf direct-into into)
+                                       scanner))))))))
                count direct-into))))))))
 
 (defun create-scanner (regex &rest options)
