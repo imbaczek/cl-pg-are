@@ -420,9 +420,15 @@ The second value is true when the rewrite removes every reference."
 
 (defstruct are-delimited-reference
   (delimiter #\Space :type character :read-only t)
+  (delimiter-code 32 :type (unsigned-byte 32) :read-only t)
   (capture-run nil :read-only t)
   (minimum 1 :type fixnum :read-only t)
-  (maximum nil :type (or null fixnum) :read-only t))
+  (maximum nil :type (or null fixnum) :read-only t)
+  (single-ascii-p nil :type boolean :read-only t)
+  (run-low 0 :type (unsigned-byte 8) :read-only t)
+  (run-high 0 :type (unsigned-byte 8) :read-only t)
+  (run-min 1 :type fixnum :read-only t)
+  (run-max nil :type (or null fixnum) :read-only t))
 
 (defun are-build-backref-delimited-repeat (tree capture)
   ;; A delimiter excluded from the capture fixes the only capture endpoint.
@@ -440,8 +446,29 @@ The second value is true when the rewrite removes every reference."
                      (values (second unit) (third (first tail)) (fourth (first tail)))))))
         (when (and (typep delimiter '(integer 0 (#.char-code-limit))) (plusp minimum)
                    (plusp (second run)) (are-run-excludes-code-p run delimiter))
-          (make-are-delimited-reference :delimiter (code-char delimiter) :capture-run run
-                                        :minimum minimum :maximum maximum))))))
+          (let* ((atom (first run))
+                 (run-min (second run))
+                 (run-max (third run)))
+            (multiple-value-bind (low high)
+                (cond ((typep atom '(integer 0 127)) (values atom atom))
+                      ((integerp atom) (are-fixed-atom-range atom))
+                      ((and (consp atom) (eq (first atom) :class)
+                            (null (second atom)) (= (length (third atom)) 1))
+                       (let ((range (svref (third atom) 0)))
+                         (values (car range) (cdr range)))))
+              (let ((single-ascii-p (and (= minimum 1) (eql maximum 1)
+                                         (< delimiter 128)
+                                         low high (<= 0 low high 127))))
+                (make-are-delimited-reference
+                 :delimiter (code-char delimiter)
+                 :delimiter-code delimiter
+                 :capture-run run
+                 :minimum minimum :maximum maximum
+                 :single-ascii-p single-ascii-p
+                 :run-low (if single-ascii-p low 0)
+                 :run-high (if single-ascii-p high 0)
+                 :run-min run-min
+                 :run-max run-max)))))))))
 
 (defun are-build-backref (tree fold lookarounds has-lookarounds)
   (unless (eq (first tree) :sequence) (return-from are-build-backref nil))
@@ -1324,6 +1351,34 @@ The second value is true when the rewrite removes every reference."
                                       :start2 (+ start index) :end2 (+ start end)))
       (string= text text :end1 width :start2 start :end2 (+ start width))))
 
+(declaim (inline are-backref-match-single-ascii-delimited))
+(defun are-backref-match-single-ascii-delimited (plan text)
+  "Match ^([low-high]{min,max})D\\1$ on a simple base string in one pass.
+Returns the capture width on a match, or NIL on a miss."
+  (declare (type are-delimited-reference plan)
+           (type simple-base-string text)
+           (optimize (speed 3) (safety 0)))
+  (let ((length (length text)))
+    (declare (type fixnum length))
+    (when (oddp length)
+      (let ((width (ash length -1))
+            (run-min (are-delimited-reference-run-min plan))
+            (run-max (are-delimited-reference-run-max plan)))
+        (declare (type fixnum width run-min))
+        (when (and (>= width run-min)
+                   (or (null run-max) (<= width (the fixnum run-max)))
+                   (= (char-code (char text width))
+                      (are-delimited-reference-delimiter-code plan)))
+          (let ((low (are-delimited-reference-run-low plan))
+                (high (are-delimited-reference-run-high plan))
+                (second (the fixnum (1+ width))))
+            (declare (type (unsigned-byte 8) low high) (type fixnum second))
+            (when (loop for index of-type fixnum below width
+                        for code of-type (unsigned-byte 8) = (char-code (char text index))
+                        always (and (= code (char-code (char text (the fixnum (+ second index)))))
+                                    (<= low code high)))
+              width)))))))
+
 (defun are-backref-match-delimited-repeat (plan text span poll)
   (declare (type are-delimited-reference plan) (type simple-string text)
            (type (or null function) poll) (optimize (speed 3)))
@@ -1333,6 +1388,12 @@ The second value is true when the rewrite removes every reference."
     ;; width and hence the delimiter position.
     (when (and (null poll) (eql (are-delimited-reference-maximum plan) 1)
                (= (are-delimited-reference-minimum plan) 1))
+      (when (and (are-delimited-reference-single-ascii-p plan)
+                 (typep text 'simple-base-string))
+        (let ((width (are-backref-match-single-ascii-delimited plan text)))
+          (when (and span width)
+            (setf (aref span 0) 0 (aref span 1) width))
+          (return-from are-backref-match-delimited-repeat (values (not (null width)) t))))
       (let* ((width (ash length -1))
              (matched (and (oddp length) (char= (char text width) delimiter)
                            (are-backref-delimited-copy-p text (1+ width) width nil)

@@ -294,7 +294,12 @@ capacity >= (LENGTH TEXT) and not currently in use."
          (let ((run (are-nfa-literal-run program)))
            (when run
              (check-workspace workspace pattern text)
-             (return-from match-p (not (null (are-match-literal-run run text))))))))))
+             (return-from match-p (not (null (are-match-literal-run run text)))))))
+        ((are-backref-p program)
+         (let ((delim (are-backref-delimited-repeat program)))
+           (when (and delim (are-delimited-reference-single-ascii-p delim))
+             (check-workspace workspace pattern text)
+             (return-from match-p (are-backref-match-single-ascii-delimited delim text))))))))
   (run-pattern pattern text nil poll workspace))
 
 (defun match-span (pattern text &key poll workspace)
@@ -326,7 +331,14 @@ POLL and WORKSPACE follow the same contracts as MATCH-P."
                (return-from match-span
                  (if hit
                      (values hit (the fixnum (+ (the fixnum hit) (are-short-literal-width short-plan))))
-                     (values nil nil))))))))))
+                     (values nil nil)))))))
+        ((are-backref-p program)
+         (let ((delim (are-backref-delimited-repeat program)))
+           (when (and delim (are-delimited-reference-single-ascii-p delim))
+             (check-workspace workspace pattern text)
+             (let ((width (are-backref-match-single-ascii-delimited delim text)))
+               (return-from match-span
+                 (if width (values 0 width) (values nil nil))))))))))
   (let ((span (make-array 2 :element-type 'span-word)))
     (declare (dynamic-extent span))
     (if (run-pattern pattern text span poll workspace)
