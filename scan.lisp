@@ -2065,20 +2065,21 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
         (run-loop)))))
 
 (defun run-direct-vm (vm text start end &optional out-starts out-ends (offset 0))
-  "Execute VM on TEXT[START, END). Returns (VALUES T STARTS ENDS MATCH-END) on match,
-(VALUES NIL NIL NIL) on miss, or (VALUES :FALLBACK NIL NIL) if step/stack budget exceeded."
-  (declare (type direct-vm vm) (type simple-string text) (type fixnum start end offset)
+  "Execute compiled DIRECT-VM on simple-string TEXT[START, END).
+Returns (VALUES T STARTS ENDS MATCH-END), (VALUES NIL NIL NIL), or (VALUES :FALLBACK NIL NIL)."
+  (declare (ignorable end)
+           (type direct-vm vm) (type simple-string text) (type fixnum start end offset)
            (type (or null simple-vector) out-starts out-ends)
            (optimize (speed 3) (safety 0)))
   (unless (direct-vm-has-splits-p vm)
-    (return-from run-direct-vm
-      (run-direct-vm-det vm text start end out-starts out-ends offset)))
+    (return-from run-direct-vm (run-direct-vm-det vm text start end out-starts out-ends offset)))
   (let* ((code (direct-vm-code vm))
          (class-lo (direct-vm-class-lo vm))
          (class-hi (direct-vm-class-hi vm))
          (class-na (direct-vm-class-non-ascii vm))
          (classes (direct-vm-classes vm))
          (cap-count (direct-vm-capture-count vm))
+         (vec-char-probe *are-vector-probe-char*)
          (bt-pc (make-array 32 :element-type 'fixnum))
          (bt-pos (make-array 32 :element-type 'fixnum))
          (bt-undo (make-array 32 :element-type 'fixnum))
@@ -2091,7 +2092,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
          (steps (the fixnum (+ 256 (the fixnum (ash (the fixnum (- end start)) 3)))))
          (pc 0)
          (pos start))
-    (declare (ignorable code class-lo class-hi class-na classes cap-count
+    (declare (ignorable code class-lo class-hi class-na classes cap-count vec-char-probe
                         bt-pc bt-pos bt-undo undo-slot undo-val cap-starts cap-ends
                         bt-depth undo-depth steps pc pos)
              (dynamic-extent bt-pc bt-pos bt-undo undo-slot undo-val cap-starts cap-ends)
@@ -2103,249 +2104,264 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
     (dotimes (i cap-count)
       (setf (aref cap-starts i) -1 (aref cap-ends i) -1))
     (macrolet ((run-loop ()
-                 `(loop
-                    (when (zerop (decf steps))
-                      (return-from run-direct-vm (values :fallback nil nil)))
-                    (let* ((base (ash pc 2))
-                           (op (aref code base))
-                           (a1 (aref code (the fixnum (+ base 1))))
-                           (a2 (aref code (the fixnum (+ base 2))))
-                           (a3 (aref code (the fixnum (+ base 3)))))
-                      (declare (type fixnum base) (type (unsigned-byte 32) op a1 a2 a3))
-                      (block step
-                        (flet ((fail ()
-                                 (when (zerop bt-depth)
-                                   (return-from run-direct-vm (values nil nil nil)))
-                                 (decf bt-depth)
-                                 (setf pc (aref bt-pc bt-depth)
-                                       pos (aref bt-pos bt-depth))
-                                 (let ((target-undo (aref bt-undo bt-depth)))
-                                   (declare (type fixnum target-undo))
-                                   (loop while (> undo-depth target-undo)
-                                         do (decf undo-depth)
-                                            (let ((slot (aref undo-slot undo-depth))
-                                                  (val (aref undo-val undo-depth)))
-                                              (declare (type fixnum slot val))
-                                              (if (< slot 32)
-                                                  (setf (aref cap-starts slot) val)
-                                                  (setf (aref cap-ends (- slot 32)) val)))))
-                                 (return-from step)))
-                          (declare (inline fail))
-                          (case op
-                            (#.+vm-match+
-                             (return-from run-direct-vm
-                               (direct-vm-match-result cap-count cap-starts cap-ends pos
-                                                       out-starts out-ends offset)))
-                            (#.+vm-eos+
-                             (if (= pos end) (incf pc) (fail)))
-                            (#.+vm-lit+
-                             (if (and (< pos end) (= (char-code (char text pos)) a1))
-                                 (progn (incf pos) (incf pc))
-                                 (fail)))
-                            (#.+vm-atom+
-                             (if (and (< pos end) (are-fixed-atom-p a1 (char-code (char text pos))))
-                                 (progn (incf pos) (incf pc))
-                                 (fail)))
-                            (#.+vm-class+
-                             (if (and (< pos end) (direct-vm-class-match a1 (char-code (char text pos)) class-lo class-hi class-na classes))
-                                 (progn (incf pos) (incf pc))
-                                 (fail)))
-                            (#.+vm-class-exact+
-                             (let ((need (+ pos a2)))
-                               (declare (type fixnum need))
-                               (if (<= need end)
-                                   (let ((ok t))
-                                     (loop for p of-type fixnum from pos below need
-                                           unless (direct-vm-class-match a1 (char-code (char text p)) class-lo class-hi class-na classes)
-                                             do (setf ok nil) (return))
-                                     (if ok
-                                         (progn (setf pos need) (incf pc))
-                                         (fail)))
-                                   (fail))))
-                            (#.+vm-not-char-run+
-                             (let ((p pos))
-                               (declare (type fixnum p))
-                               (cond
-                                 ((= a3 1)
-                                  (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
-                                        while (and (/= c a1) (/= c 10))
-                                        do (incf p)))
-                                 ((and (typep text 'simple-base-string)
-                                       (< a1 128) (>= (- end p) 16)
-                                       *are-vector-probe-char*)
-                                  (let ((hit (funcall (the function *are-vector-probe-char*) text p end a1)))
-                                    (setf p (if hit (the fixnum hit) end))))
-                                 #+(and little-endian 64-bit sb-unicode)
-                                 ((and (typep text 'simple-base-string)
-                                       (< a1 128) (>= (- end p) 8))
-                                  (setf p
-                                        (block find-stop
-                                          (do-swar-byte-masks
-                                              (base mask text p end (swar-broadcast a1) :ascii t)
-                                            (return-from find-stop
-                                              (the fixnum (+ base (swar-first-lane mask)))))
-                                          end)))
-                                 (t
-                                  (loop while (< p end)
-                                        while (/= (char-code (char text p)) a1)
-                                        do (incf p))))
-                               (if (>= (- p pos) a2)
-                                   (progn (setf pos p) (incf pc))
-                                   (fail))))
-                            (#.+vm-class-run+
-                             (let ((p pos))
-                               (declare (type fixnum p))
-                               (loop while (< p end)
-                                     while (direct-vm-class-match a1 (char-code (char text p)) class-lo class-hi class-na classes)
-                                     do (incf p))
-                               (if (>= (- p pos) a2)
-                                   (progn (setf pos p) (incf pc))
-                                   (fail))))
-                            (#.+vm-cap-not-char-delim+
-                             (let ((p pos)
-                                   (min-c (logand a3 1))
-                                   (ex-nl (ash a3 -1)))
-                               (declare (type fixnum p min-c ex-nl))
-                               (if (= ex-nl 1)
-                                   (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
-                                         while (and (/= c a2) (/= c 10))
-                                         do (incf p))
-                                   (loop while (< p end)
-                                         while (/= (char-code (char text p)) a2)
-                                         do (incf p)))
-                               (if (and (>= (- p pos) min-c) (< p end) (= (char-code (char text p)) a2))
-                                   (progn
-                                     (when (plusp bt-depth)
-                                       (when (> (+ undo-depth 2) 64)
-                                         (return-from run-direct-vm (values :fallback nil nil)))
-                                       (setf (aref undo-slot undo-depth) a1
-                                             (aref undo-val undo-depth) (aref cap-starts a1)
-                                             (aref undo-slot (1+ undo-depth)) (+ a1 32)
-                                             (aref undo-val (1+ undo-depth)) (aref cap-ends a1))
-                                       (incf undo-depth 2))
-                                     (setf (aref cap-starts a1) pos
-                                           (aref cap-ends a1) p
-                                           pos (the fixnum (1+ p)))
-                                     (incf pc))
-                                   (fail))))
-                            (#.+vm-cap-class-delim+
-                             (let ((p pos)
-                                   (min-c (logand a3 1))
-                                   (delim-c (ash a3 -2)))
-                               (declare (type fixnum p min-c) (type (unsigned-byte 32) delim-c))
-                               (loop while (< p end)
-                                     while (direct-vm-class-match a2 (char-code (char text p)) class-lo class-hi class-na classes)
-                                     do (incf p))
-                               (if (and (>= (- p pos) min-c) (< p end) (= (char-code (char text p)) delim-c))
-                                   (progn
-                                     (when (plusp bt-depth)
-                                       (when (> (+ undo-depth 2) 64)
-                                         (return-from run-direct-vm (values :fallback nil nil)))
-                                       (setf (aref undo-slot undo-depth) a1
-                                             (aref undo-val undo-depth) (aref cap-starts a1)
-                                             (aref undo-slot (1+ undo-depth)) (+ a1 32)
-                                             (aref undo-val (1+ undo-depth)) (aref cap-ends a1))
-                                       (incf undo-depth 2))
-                                     (setf (aref cap-starts a1) pos
-                                           (aref cap-ends a1) p
-                                           pos (the fixnum (1+ p)))
-                                     (incf pc))
-                                   (fail))))
-                            (#.+vm-lazy-until-char+
-                             (let ((p pos) (found -1))
-                               (declare (type fixnum p found))
+                 `(tagbody
+                   next-step
+                     (when (zerop (decf steps))
+                       (return-from run-direct-vm (values :fallback nil nil)))
+                     (let* ((base (ash pc 2))
+                            (op (aref code base))
+                            (a1 (aref code (the fixnum (+ base 1)))))
+                       (declare (type fixnum base) (type (unsigned-byte 32) op a1))
+                       (case op
+                         (#.+vm-match+
+                          (return-from run-direct-vm
+                            (direct-vm-match-result cap-count cap-starts cap-ends pos
+                                                    out-starts out-ends offset)))
+                         (#.+vm-eos+
+                          (if (= pos end) (incf pc) (go fail-step)))
+                         (#.+vm-lit+
+                          (if (and (< pos end) (= (char-code (char text pos)) a1))
+                              (progn (incf pos) (incf pc))
+                              (go fail-step)))
+                         (#.+vm-atom+
+                          (if (and (< pos end) (are-fixed-atom-p a1 (char-code (char text pos))))
+                              (progn (incf pos) (incf pc))
+                              (go fail-step)))
+                         (#.+vm-class+
+                          (if (and (< pos end) (direct-vm-class-match a1 (char-code (char text pos)) class-lo class-hi class-na classes))
+                              (progn (incf pos) (incf pc))
+                              (go fail-step)))
+                         (#.+vm-class-exact+
+                          (let* ((a2 (aref code (the fixnum (+ base 2))))
+                                 (need (+ pos a2)))
+                            (declare (type (unsigned-byte 32) a2) (type fixnum need))
+                            (if (<= need end)
+                                (let ((ok t))
+                                  (loop for p of-type fixnum from pos below need
+                                        unless (direct-vm-class-match a1 (char-code (char text p)) class-lo class-hi class-na classes)
+                                          do (setf ok nil) (return))
+                                  (if ok
+                                      (progn (setf pos need) (incf pc))
+                                      (go fail-step)))
+                                (go fail-step))))
+                         (#.+vm-not-char-run+
+                          (let ((a2 (aref code (the fixnum (+ base 2))))
+                                (a3 (aref code (the fixnum (+ base 3))))
+                                (p pos))
+                            (declare (type (unsigned-byte 32) a2 a3) (type fixnum p))
+                            (cond
+                              ((= a3 1)
                                (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
-                                     do (when (= c a2) (setf found p) (return))
-                                        (unless (are-fixed-atom-p a1 c) (return))
-                                        (incf p))
-                               (if (>= found 0)
-                                   (progn
-                                     (when (and (< (1+ found) end) (are-fixed-atom-p a1 a2))
-                                       (when (>= bt-depth 32)
-                                         (return-from run-direct-vm (values :fallback nil nil)))
-                                       (setf (aref bt-pc bt-depth) pc
-                                             (aref bt-pos bt-depth) (1+ found)
-                                             (aref bt-undo bt-depth) undo-depth)
-                                       (incf bt-depth))
-                                     (setf pos found pc a3))
-                                   (fail))))
-                            (#.+vm-capture-dot-tail+
-                             (direct-vm-exec-capture-dot-tail run-direct-vm (fail)))
-                            (#.+vm-lazy-until-2char+
-                             (let ((from pos) (found -1) (lim (1- end))
-                                              (probe *are-vector-probe-pair*)
-                                              (char-probe *are-vector-probe-char*))
-                               (declare (type fixnum from found lim))
-                               (cond
-                                 ((and (= a1 +are-dot+) probe
-                                       (>= (- lim pos) 32)
-                                       (typep text 'simple-base-string)
-                                       (< a2 128) (< a3 128))
-                                  (multiple-value-bind (hit tail)
-                                      (funcall (the function probe) text pos lim a2 a3 1 nil nil)
-                                    (if hit (setf found hit) (setf from tail))))
-                                 ((and (= a1 +are-dot+) char-probe
-                                       (>= (- lim pos) 16))
-                                  (loop for nil = (unless (< from lim) (loop-finish))
-                                        for hit = (funcall (the function char-probe) text from lim a2)
-                                        while hit
-                                        do (when (= (char-code (char text (the fixnum (1+ (the fixnum hit))))) a3)
-                                             (setf found (the fixnum hit))
-                                             (return))
-                                           (setf from (the fixnum (1+ (the fixnum hit))))
-                                        finally (setf from lim))))
-                               (when (minusp found)
-                                 (loop for p of-type fixnum from from below lim
-                                       for c of-type (unsigned-byte 32) = (char-code (char text p))
-                                       do (when (and (= c a2)
-                                                     (= (char-code (char text (the fixnum (1+ p)))) a3))
-                                            (setf found p) (return))
-                                          (unless (or (= a1 +are-dot+) (are-fixed-atom-p a1 c))
-                                            (return))))
-                               (if (>= found 0)
-                                   (progn
-                                     (when (and (< (1+ found) lim) (are-fixed-atom-p a1 a2))
-                                       (when (>= bt-depth 32)
-                                         (return-from run-direct-vm (values :fallback nil nil)))
-                                       (setf (aref bt-pc bt-depth) pc
-                                             (aref bt-pos bt-depth) (1+ found)
-                                             (aref bt-undo bt-depth) undo-depth)
-                                       (incf bt-depth))
-                                     (setf pos found pc (1+ pc)))
-                                   (fail))))
-                            (#.+vm-save-start+
-                             (when (plusp bt-depth)
-                               (when (>= undo-depth 64)
-                                 (return-from run-direct-vm (values :fallback nil nil)))
-                               (setf (aref undo-slot undo-depth) a1
-                                     (aref undo-val undo-depth) (aref cap-starts a1))
-                               (incf undo-depth))
-                             (setf (aref cap-starts a1) pos)
-                             (incf pc))
-                            (#.+vm-save-end+
-                             (when (plusp bt-depth)
-                               (when (>= undo-depth 64)
-                                 (return-from run-direct-vm (values :fallback nil nil)))
-                               (setf (aref undo-slot undo-depth) (+ a1 32)
-                                     (aref undo-val undo-depth) (aref cap-ends a1))
-                               (incf undo-depth))
-                             (setf (aref cap-ends a1) pos)
-                             (incf pc))
-                            (#.+vm-split+
-                             (when (>= bt-depth 32)
-                               (return-from run-direct-vm (values :fallback nil nil)))
-                             (setf (aref bt-pc bt-depth) a2
-                                   (aref bt-pos bt-depth) pos
-                                   (aref bt-undo bt-depth) undo-depth)
-                             (incf bt-depth)
-                             (setf pc a1))
-                            (#.+vm-if-char+
-                             (if (and (< pos end) (= (char-code (char text pos)) a1))
-                                 (incf pc)
-                                 (setf pc a2)))
-                            (#.+vm-jump+
-                             (setf pc a1))
-                            (otherwise (fail)))))))))
+                                     while (and (/= c a1) (/= c 10))
+                                     do (incf p)))
+                              ((and (typep text 'simple-base-string)
+                                    (< a1 128) (>= (- end p) 16)
+                                    vec-char-probe)
+                               (let ((hit (funcall (the function vec-char-probe) text p end a1)))
+                                 (setf p (if hit (the fixnum hit) end))))
+                              #+(and little-endian 64-bit sb-unicode)
+                              ((and (typep text 'simple-base-string)
+                                    (< a1 128) (>= (- end p) 8))
+                               (setf p
+                                     (block find-stop
+                                       (do-swar-byte-masks
+                                           (base mask text p end (swar-broadcast a1) :ascii t)
+                                         (return-from find-stop
+                                           (the fixnum (+ base (swar-first-lane mask)))))
+                                       end)))
+                              (t
+                               (loop while (< p end)
+                                     while (/= (char-code (char text p)) a1)
+                                     do (incf p))))
+                            (if (>= (- p pos) a2)
+                                (progn (setf pos p) (incf pc))
+                                (go fail-step))))
+                         (#.+vm-class-run+
+                          (let ((a2 (aref code (the fixnum (+ base 2))))
+                                (p pos))
+                            (declare (type (unsigned-byte 32) a2) (type fixnum p))
+                            (loop while (< p end)
+                                  while (direct-vm-class-match a1 (char-code (char text p)) class-lo class-hi class-na classes)
+                                  do (incf p))
+                            (if (>= (- p pos) a2)
+                                (progn (setf pos p) (incf pc))
+                                (go fail-step))))
+                         (#.+vm-cap-not-char-delim+
+                          (let* ((a2 (aref code (the fixnum (+ base 2))))
+                                 (a3 (aref code (the fixnum (+ base 3))))
+                                 (p pos)
+                                 (min-c (logand a3 1))
+                                 (ex-nl (ash a3 -1)))
+                            (declare (type (unsigned-byte 32) a2 a3) (type fixnum p min-c ex-nl))
+                            (if (= ex-nl 1)
+                                (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
+                                      while (and (/= c a2) (/= c 10))
+                                      do (incf p))
+                                (loop while (< p end)
+                                      while (/= (char-code (char text p)) a2)
+                                      do (incf p)))
+                            (if (and (>= (- p pos) min-c) (< p end) (= (char-code (char text p)) a2))
+                                (progn
+                                  (when (plusp bt-depth)
+                                    (when (> (+ undo-depth 2) 64)
+                                      (return-from run-direct-vm (values :fallback nil nil)))
+                                    (setf (aref undo-slot undo-depth) a1
+                                          (aref undo-val undo-depth) (aref cap-starts a1)
+                                          (aref undo-slot (1+ undo-depth)) (+ a1 32)
+                                          (aref undo-val (1+ undo-depth)) (aref cap-ends a1))
+                                    (incf undo-depth 2))
+                                  (setf (aref cap-starts a1) pos
+                                        (aref cap-ends a1) p
+                                        pos (the fixnum (1+ p)))
+                                  (incf pc))
+                                (go fail-step))))
+                         (#.+vm-cap-class-delim+
+                          (let* ((a2 (aref code (the fixnum (+ base 2))))
+                                 (a3 (aref code (the fixnum (+ base 3))))
+                                 (p pos)
+                                 (min-c (logand a3 1))
+                                 (delim-c (ash a3 -2)))
+                            (declare (type (unsigned-byte 32) a2 a3 delim-c) (type fixnum p min-c))
+                            (loop while (< p end)
+                                  while (direct-vm-class-match a2 (char-code (char text p)) class-lo class-hi class-na classes)
+                                  do (incf p))
+                            (if (and (>= (- p pos) min-c) (< p end) (= (char-code (char text p)) delim-c))
+                                (progn
+                                  (when (plusp bt-depth)
+                                    (when (> (+ undo-depth 2) 64)
+                                      (return-from run-direct-vm (values :fallback nil nil)))
+                                    (setf (aref undo-slot undo-depth) a1
+                                          (aref undo-val undo-depth) (aref cap-starts a1)
+                                          (aref undo-slot (1+ undo-depth)) (+ a1 32)
+                                          (aref undo-val (1+ undo-depth)) (aref cap-ends a1))
+                                    (incf undo-depth 2))
+                                  (setf (aref cap-starts a1) pos
+                                        (aref cap-ends a1) p
+                                        pos (the fixnum (1+ p)))
+                                  (incf pc))
+                                (go fail-step))))
+                         (#.+vm-lazy-until-char+
+                          (let ((a2 (aref code (the fixnum (+ base 2))))
+                                (a3 (aref code (the fixnum (+ base 3))))
+                                (p pos)
+                                (found -1))
+                            (declare (type (unsigned-byte 32) a2 a3) (type fixnum p found))
+                            (loop for c of-type (unsigned-byte 32) = (if (< p end) (char-code (char text p)) (loop-finish))
+                                  do (when (= c a2) (setf found p) (return))
+                                     (unless (are-fixed-atom-p a1 c) (return))
+                                     (incf p))
+                            (if (>= found 0)
+                                (progn
+                                  (when (and (< (1+ found) end) (are-fixed-atom-p a1 a2))
+                                    (when (>= bt-depth 32)
+                                      (return-from run-direct-vm (values :fallback nil nil)))
+                                    (setf (aref bt-pc bt-depth) pc
+                                          (aref bt-pos bt-depth) (1+ found)
+                                          (aref bt-undo bt-depth) undo-depth)
+                                    (incf bt-depth))
+                                  (setf pos found pc a3))
+                                (go fail-step))))
+                         (#.+vm-capture-dot-tail+
+                          (let ((a2 (aref code (the fixnum (+ base 2))))
+                                (a3 (aref code (the fixnum (+ base 3)))))
+                            (declare (type (unsigned-byte 32) a2 a3))
+                            (direct-vm-exec-capture-dot-tail run-direct-vm (go fail-step))))
+                         (#.+vm-lazy-until-2char+
+                          (let ((a2 (aref code (the fixnum (+ base 2))))
+                                (a3 (aref code (the fixnum (+ base 3))))
+                                (from pos) (found -1) (lim (1- end))
+                                (probe *are-vector-probe-pair*))
+                            (declare (type (unsigned-byte 32) a2 a3) (type fixnum from found lim))
+                            (cond
+                              ((and (= a1 +are-dot+) probe
+                                    (>= (- lim pos) 32)
+                                    (typep text 'simple-base-string)
+                                    (< a2 128) (< a3 128))
+                               (multiple-value-bind (hit tail)
+                                   (funcall (the function probe) text pos lim a2 a3 1 nil nil)
+                                 (if hit (setf found hit) (setf from tail))))
+                              ((and (= a1 +are-dot+) vec-char-probe
+                                    (>= (- lim pos) 16))
+                               (loop for nil = (unless (< from lim) (loop-finish))
+                                     for hit = (funcall (the function vec-char-probe) text from lim a2)
+                                     while hit
+                                     do (when (= (char-code (char text (the fixnum (1+ (the fixnum hit))))) a3)
+                                          (setf found (the fixnum hit))
+                                          (return))
+                                        (setf from (the fixnum (1+ (the fixnum hit))))
+                                     finally (setf from lim))))
+                            (when (minusp found)
+                              (loop for p of-type fixnum from from below lim
+                                    for c of-type (unsigned-byte 32) = (char-code (char text p))
+                                    do (when (and (= c a2)
+                                                  (= (char-code (char text (the fixnum (1+ p)))) a3))
+                                         (setf found p) (return))
+                                       (unless (or (= a1 +are-dot+) (are-fixed-atom-p a1 c))
+                                         (return))))
+                            (if (>= found 0)
+                                (progn
+                                  (when (and (< (1+ found) lim) (are-fixed-atom-p a1 a2))
+                                    (when (>= bt-depth 32)
+                                      (return-from run-direct-vm (values :fallback nil nil)))
+                                    (setf (aref bt-pc bt-depth) pc
+                                          (aref bt-pos bt-depth) (1+ found)
+                                          (aref bt-undo bt-depth) undo-depth)
+                                    (incf bt-depth))
+                                  (setf pos found pc (1+ pc)))
+                                (go fail-step))))
+                         (#.+vm-save-start+
+                          (when (plusp bt-depth)
+                            (when (>= undo-depth 64)
+                              (return-from run-direct-vm (values :fallback nil nil)))
+                            (setf (aref undo-slot undo-depth) a1
+                                  (aref undo-val undo-depth) (aref cap-starts a1))
+                            (incf undo-depth))
+                          (setf (aref cap-starts a1) pos)
+                          (incf pc))
+                         (#.+vm-save-end+
+                          (when (plusp bt-depth)
+                            (when (>= undo-depth 64)
+                              (return-from run-direct-vm (values :fallback nil nil)))
+                            (setf (aref undo-slot undo-depth) (+ a1 32)
+                                  (aref undo-val undo-depth) (aref cap-ends a1))
+                            (incf undo-depth))
+                          (setf (aref cap-ends a1) pos)
+                          (incf pc))
+                         (#.+vm-split+
+                          (let ((a2 (aref code (the fixnum (+ base 2)))))
+                            (declare (type (unsigned-byte 32) a2))
+                            (when (>= bt-depth 32)
+                              (return-from run-direct-vm (values :fallback nil nil)))
+                            (setf (aref bt-pc bt-depth) a2
+                                  (aref bt-pos bt-depth) pos
+                                  (aref bt-undo bt-depth) undo-depth)
+                            (incf bt-depth)
+                            (setf pc a1)))
+                         (#.+vm-if-char+
+                          (if (and (< pos end) (= (char-code (char text pos)) a1))
+                              (incf pc)
+                              (setf pc (aref code (the fixnum (+ base 2))))))
+                         (#.+vm-jump+
+                          (setf pc a1))
+                         (otherwise (go fail-step))))
+                     (go next-step)
+                   fail-step
+                     (when (zerop bt-depth)
+                       (return-from run-direct-vm (values nil nil nil)))
+                     (decf bt-depth)
+                     (setf pc (aref bt-pc bt-depth)
+                           pos (aref bt-pos bt-depth))
+                     (let ((target-undo (aref bt-undo bt-depth)))
+                       (declare (type fixnum target-undo))
+                       (loop while (> undo-depth target-undo)
+                             do (decf undo-depth)
+                                (let ((slot (aref undo-slot undo-depth))
+                                      (val (aref undo-val undo-depth)))
+                                  (declare (type fixnum slot val))
+                                  (if (< slot 32)
+                                      (setf (aref cap-starts slot) val)
+                                      (setf (aref cap-ends (- slot 32)) val)))))
+                     (go next-step))))
       (%with-string-layout text
         (run-loop)))))
 
@@ -2516,8 +2532,9 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
 
 (defun make-anchored-vm-scanner (vm start-probe tree count source &optional into-p)
   (let* ((min-width (direct-vm-min-width vm))
+         (has-splits (direct-vm-has-splits-p vm))
          (fallback
-           (when (direct-vm-has-splits-p vm)
+           (when has-splits
              (let* ((whole-tree (if (zerop count) tree (select-capture-in-tree tree 0)))
                     (fast-ok (and (<= (are-nfa-build-steps whole-tree nil) +are-compile-work-limit+)
                                   (loop for index from 1 to count
@@ -2531,52 +2548,99 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                (if fast-ok
                    (make-lazy-scan-fallback build)
                    (funcall build))))))
+    (declare (type fixnum min-width count))
     (values
      (lambda (text start end)
        (declare (optimize (speed 3)))
-       (check-type text string)
-       (unless (<= 0 start end (length text))
-         (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
-       (let ((start start) (end end))
-         (declare (type fixnum start end))
-         (when (>= (- end start) min-width)
-           (let* ((simple (simple-string-p text))
-                  (subject (if simple text (scan-subject text start end)))
-                  (offset (if simple 0 start))
-                  (from (- start offset))
-                  (to (- end offset)))
-             (when (or (not start-probe) (are-start-probe-p start-probe subject from to))
-               (multiple-value-bind (status starts ends match-end)
-                   (run-direct-vm vm subject from to nil nil offset)
-                 (cond
-                   ((eq status t)
-                    (values start (+ offset match-end) starts ends))
-                   ((eq status :fallback)
-                    (funcall fallback text start end)))))))))
+       (if (typep text 'simple-base-string)
+           (let ((len (length text)))
+             (declare (type fixnum len))
+             (unless (and (typep start 'fixnum) (typep end 'fixnum)
+                          (<= 0 (the fixnum start) (the fixnum end) len))
+               (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end len))
+             (let ((start (the fixnum start)) (end (the fixnum end)))
+               (declare (type fixnum start end))
+               (when (>= (the fixnum (- end start)) min-width)
+                 (when (or (not start-probe) (are-start-probe-p start-probe text start end))
+                   (multiple-value-bind (status starts ends match-end)
+                       (if has-splits
+                           (run-direct-vm vm text start end nil nil 0)
+                           (run-direct-vm-det vm text start end nil nil 0))
+                     (cond
+                       ((eq status t)
+                        (values start (the fixnum match-end) starts ends))
+                       ((eq status :fallback)
+                        (funcall (the function fallback) text start end))))))))
+           (progn
+             (check-type text string)
+             (unless (<= 0 start end (length text))
+               (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
+             (let ((start start) (end end))
+               (declare (type fixnum start end))
+               (when (>= (- end start) min-width)
+                 (let* ((simple (simple-string-p text))
+                        (subject (if simple text (scan-subject text start end)))
+                        (offset (if simple 0 start))
+                        (from (- start offset))
+                        (to (- end offset)))
+                   (when (or (not start-probe) (are-start-probe-p start-probe subject from to))
+                     (multiple-value-bind (status starts ends match-end)
+                         (if has-splits
+                             (run-direct-vm vm subject from to nil nil offset)
+                             (run-direct-vm-det vm subject from to nil nil offset))
+                       (cond
+                         ((eq status t)
+                          (values start (+ offset (the fixnum match-end)) starts ends))
+                         ((eq status :fallback)
+                          (funcall (the function fallback) text start end)))))))))))
      (when into-p
        (lambda (text start end starts ends)
          (declare (optimize (speed 3)))
-         (check-type text string)
-         (unless (<= 0 start end (length text))
-           (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
-         (check-scan-output starts ends count)
-         (let ((start start) (end end))
-           (declare (type fixnum start end))
-           (when (>= (- end start) min-width)
-             (let* ((simple (simple-string-p text))
-                    (subject (if simple text (scan-subject text start end)))
-                    (offset (if simple 0 start))
-                    (from (- start offset))
-                    (to (- end offset)))
-               (when (or (not start-probe) (are-start-probe-p start-probe subject from to))
-                 (multiple-value-bind (status out-s out-e match-end)
-                     (run-direct-vm vm subject from to starts ends offset)
-                   (declare (ignore out-s out-e))
-                   (cond
-                     ((eq status t)
-                      (values start (+ offset match-end) count))
-                     ((eq status :fallback)
-                      (copy-scan-captures fallback text start end count starts ends)))))))))))))
+         (if (typep text 'simple-base-string)
+             (let ((len (length text)))
+               (declare (type fixnum len))
+               (unless (and (typep start 'fixnum) (typep end 'fixnum)
+                            (<= 0 (the fixnum start) (the fixnum end) len))
+                 (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end len))
+               (check-scan-output starts ends count)
+               (let ((start (the fixnum start)) (end (the fixnum end)))
+                 (declare (type fixnum start end))
+                 (when (>= (the fixnum (- end start)) min-width)
+                   (when (or (not start-probe) (are-start-probe-p start-probe text start end))
+                     (multiple-value-bind (status out-s out-e match-end)
+                         (if has-splits
+                             (run-direct-vm vm text start end starts ends 0)
+                             (run-direct-vm-det vm text start end starts ends 0))
+                       (declare (ignore out-s out-e))
+                       (cond
+                         ((eq status t)
+                          (values start (the fixnum match-end) count))
+                         ((eq status :fallback)
+                          (copy-scan-captures fallback text start end count starts ends))))))))
+             (progn
+               (check-type text string)
+               (unless (<= 0 start end (length text))
+                 (error "Invalid scan bounds [~a, ~a) for a string of length ~a." start end (length text)))
+               (check-scan-output starts ends count)
+               (let ((start start) (end end))
+                 (declare (type fixnum start end))
+                 (when (>= (- end start) min-width)
+                   (let* ((simple (simple-string-p text))
+                          (subject (if simple text (scan-subject text start end)))
+                          (offset (if simple 0 start))
+                          (from (- start offset))
+                          (to (- end offset)))
+                     (when (or (not start-probe) (are-start-probe-p start-probe subject from to))
+                       (multiple-value-bind (status out-s out-e match-end)
+                           (if has-splits
+                               (run-direct-vm vm subject from to starts ends offset)
+                               (run-direct-vm-det vm subject from to starts ends offset))
+                         (declare (ignore out-s out-e))
+                         (cond
+                           ((eq status t)
+                            (values start (+ offset (the fixnum match-end)) count))
+                           ((eq status :fallback)
+                            (copy-scan-captures fallback text start end count starts ends)))))))))))))))
 
 (defun scan-try-anchored-direct (resolved fold lookarounds newline-anchor count source into-p)
   "Compile an anchored direct scanner when the VM can select the complete match."
@@ -2981,11 +3045,13 @@ groups in capture order. Return the whole-match start, end and capture count.
 On a miss return NIL and leave both vectors untouched. Entries beyond the
 capture count are preserved. Callers must use separate vectors for
 concurrent scans."
+  (declare (optimize (speed 3)))
   (check-type start (integer 0))
   (check-type end (integer 0))
-  (funcall (etypecase regex
-             (string (create-scanner-into regex))
-             (function regex))
+  (funcall (the function
+                (etypecase regex
+                  (string (create-scanner-into regex))
+                  (function regex)))
            target-string start end starts ends))
 
 (declaim (inline scan)
