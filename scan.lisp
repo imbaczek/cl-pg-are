@@ -2671,8 +2671,10 @@ of CLASS2."
               (when (and vm (not (direct-vm-has-splits-p vm)))
                 (let* ((plen (length prefix-codes))
                        (prefix (make-string plen :element-type 'base-char))
+                       (pair (progn
+                               (loop for c in prefix-codes for i from 0 do (setf (char prefix i) (code-char c)))
+                               (are-make-literal-pair prefix nil)))
                        (min-width (direct-vm-min-width vm)))
-                  (loop for c in prefix-codes for i from 0 do (setf (char prefix i) (code-char c)))
                   (flet ((run (text start end out-starts out-ends)
                            (declare (optimize (speed 3)))
                            (let ((base-p (typep text 'simple-base-string)))
@@ -2698,7 +2700,9 @@ of CLASS2."
                                    (declare (type simple-string subject) (type fixnum offset from to))
                                    (loop for pos of-type fixnum = from then (the fixnum (1+ (the fixnum hit)))
                                          while (<= (the fixnum (+ pos min-width)) to)
-                                         for hit = (are-literal-find subject prefix 0 plen nil nil nil nil pos to)
+                                         for hit = (if (and pair base-p (>= (the fixnum (- to pos)) 64))
+                                                       (are-find-literal-with-pair subject pos to prefix plen pair)
+                                                       (are-literal-find subject prefix 0 plen nil nil nil nil pos to))
                                          while hit
                                          do (when (or (= (the fixnum hit) from)
                                                       (char= (char subject (the fixnum (1- (the fixnum hit)))) #\Newline))

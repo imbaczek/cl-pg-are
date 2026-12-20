@@ -571,6 +571,7 @@ Return NIL for unsupported constructs, with a diagnostic when certain."
 
 (defstruct are-literal-anchor
   (literal "" :type simple-string :read-only t)
+  (pair nil :type (or null simple-vector) :read-only t)
   (rev-prefix nil :read-only t)
   (suffix nil :read-only t))
 
@@ -1501,6 +1502,70 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
                 do (setf (aref vec i) c))
           vec)))))
 
+(defun are-make-literal-pair (lit fold)
+  "Precompute a rare-pair probe vector #(pos0 c0 c1 delta) for unfolded ASCII LIT of length >= 2."
+  (when (and (not fold) (>= (length lit) 2)
+             (every (lambda (c) (< (char-code c) 128)) lit))
+    (multiple-value-bind (p0 p1) (are-literal-rare-pair lit 0 (length lit) nil)
+      (when (> p0 p1) (rotatef p0 p1))
+      (vector p0
+              (char-code (char lit p0))
+              (char-code (char lit p1))
+              (- p1 p0)))))
+
+(defun are-find-literal-with-pair (text pos end lit lit-len pair)
+  "Find the first exact occurrence of unfolded ASCII LIT in simple-base-string TEXT[POS, END)
+using precomputed rare-pair probe vector PAIR."
+  (declare (type simple-base-string text) (type simple-string lit)
+           (type fixnum pos end lit-len) (type simple-vector pair)
+           (optimize (speed 3) (safety 0)))
+  (let ((last-start (the fixnum (- end lit-len)))
+        (p0 (the fixnum (svref pair 0)))
+        (c0 (the (unsigned-byte 8) (svref pair 1)))
+        (c1 (the (unsigned-byte 8) (svref pair 2)))
+        (delta (the fixnum (svref pair 3)))
+        (probe *are-vector-probe-pair*))
+    (declare (type fixnum last-start p0 delta))
+    (when (> pos last-start) (return-from are-find-literal-with-pair nil))
+    (if (and probe (>= (the fixnum (- last-start pos)) 32))
+        (let ((pair-end (the fixnum (+ last-start p0 1))))
+          (declare (type fixnum pair-end))
+          (flet ((check-cand (cand)
+                   (declare (type fixnum cand))
+                   (loop for k of-type fixnum from 0 below lit-len
+                         always (= (char-code (char text (the fixnum (+ cand k))))
+                                   (char-code (char lit k))))))
+            (declare (inline check-cand))
+            (let ((cur (the fixnum (+ pos p0))))
+              (declare (type fixnum cur))
+              (loop while (< cur pair-end)
+                    do (multiple-value-bind (hit rest)
+                           (if (>= (the fixnum (- pair-end cur)) 32)
+                               (funcall (the function probe) text cur pair-end c0 c1 delta nil nil)
+                               (values nil cur))
+                         (cond
+                           (hit
+                            (let* ((hit-pos (the fixnum hit))
+                                   (cand (the fixnum (- hit-pos p0))))
+                              (declare (type fixnum hit-pos cand))
+                              (when (check-cand cand)
+                                (return-from are-find-literal-with-pair cand))
+                              (setf cur (the fixnum (1+ hit-pos)))))
+                           (t
+                            (loop for i of-type fixnum from (the fixnum rest) below pair-end
+                                  when (and (= (char-code (char text i)) c0)
+                                            (= (char-code (char text (the fixnum (+ i delta)))) c1)
+                                            (check-cand (the fixnum (- i p0))))
+                                    do (return-from are-find-literal-with-pair (the fixnum (- i p0))))
+                            (return-from are-find-literal-with-pair nil))))))))
+        (loop for cand of-type fixnum from pos to last-start
+              when (and (= (char-code (char text (the fixnum (+ cand p0)))) c0)
+                        (= (char-code (char text (the fixnum (+ cand p0 delta)))) c1)
+                        (loop for k of-type fixnum from 0 below lit-len
+                              always (= (char-code (char text (the fixnum (+ cand k))))
+                                        (char-code (char lit k)))))
+                return cand))))
+
 (defun are-tree-literal-anchor (tree fold)
   "Build an interior/suffix literal anchor plan for an assertion-free sequence."
   (let ((node tree))
@@ -1562,6 +1627,7 @@ ASCII range, return (VALUES FIRST-RANGE SECOND-RANGE)."
                            (and (are-nfa-p suffix)
                                 (not (are-nfa-lookarounds suffix)))))
               (make-are-literal-anchor :literal best-lit
+                                       :pair (are-make-literal-pair best-lit fold)
                                        :rev-prefix rev-prefix
                                        :suffix suffix))))))))
 
@@ -3135,6 +3201,7 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
            (type (or null function) poll) (optimize (speed 3)))
   (let* ((lit (are-literal-anchor-literal anchor))
          (lit-len (length lit))
+         (pair (are-literal-anchor-pair anchor))
          (rev-prefix (are-literal-anchor-rev-prefix anchor))
          (suffix (are-literal-anchor-suffix anchor))
          (length (length text))
@@ -3219,11 +3286,16 @@ verification exceeds 64 steps on one candidate or 16,384 steps total."
         (funcall poll))
       (loop for pos of-type fixnum = (if pre-range 1 0) then (the fixnum (1+ hit))
             for nil = (unless (<= (the fixnum (+ pos lit-len)) length) (loop-finish))
-            for hit = (if pre-range
-                          (let ((prev (are-seek-range-lit text (the fixnum (1- pos)) length
-                                                          pre-low pre-high lit0-code poll)))
-                            (when prev (the fixnum (1+ prev))))
-                          (are-literal-find text lit 0 lit-len fold nil nil poll pos length))
+            for hit = (cond
+                        (pre-range
+                         (let ((prev (are-seek-range-lit text (the fixnum (1- pos)) length
+                                                         pre-low pre-high lit0-code poll)))
+                           (when prev (the fixnum (1+ prev)))))
+                        ((and pair (not poll) (typep text 'simple-base-string)
+                              (>= (the fixnum (- length pos)) 64))
+                         (are-find-literal-with-pair text pos length lit lit-len pair))
+                        (t
+                         (are-literal-find text lit 0 lit-len fold nil nil poll pos length)))
             unless hit return (values nil t)
               do (let ((pre-res (if rev-prefix (verify-backward rev-prefix hit) :match)))
                    (when (eq pre-res :budget)
