@@ -28,7 +28,7 @@
       (walk tree))))
 
 (defun scan-program (tree fold lookarounds source)
-  (let ((program (are-build-nfa tree fold (not (null (are-nfa-first-capture tree))) lookarounds t)))
+  (let ((program (are-build-nfa tree fold (not (null (are-nfa-first-capture tree))) lookarounds t :scan)))
     (or (when (or (are-wide-nfa-p program) (and program (are-nfa-extractable-p program)))
           program)
         (are-build-general-reference tree fold lookarounds (not (null lookarounds)) t t)
