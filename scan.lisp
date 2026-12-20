@@ -2725,6 +2725,13 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
   (let ((whole-slice-safe (scan-whole-slice-safe-p whole))
         (start-probe (when (are-nfa-p whole) (are-nfa-start-probe whole)))
         (whole-small-dfa (when (and (are-nfa-p whole) (are-nfa-dfa whole)) whole))
+        (req-short-plan #+(and sbcl little-endian 64-bit)
+                        (when (and req-lit (not req-lit-fold)
+                                   (<= 2 (length req-lit) 8)
+                                   (every (lambda (c) (< (char-code c) 128)) req-lit))
+                          (make-are-short-literal req-lit 0 (length req-lit)))
+                        #-(and sbcl little-endian 64-bit) nil)
+        (req-short-probe *are-vector-probe-short-literal*)
         (req-first (when (and req-lit req-lit-fold (plusp (length req-lit)))
                      (let ((char (char req-lit 0)))
                        (when (and (typep char 'base-char)
@@ -2766,11 +2773,21 @@ with a thread-safe lazy NFA capture fallback if VM exceeds its step/backtrack bu
                                   (are-start-probe-p start-probe text start end)))
                      (let* ((direct (and whole-slice-safe (or base-p (simple-string-p text))))
                             (subject (unless direct (scan-subject text start end))))
+                       #+(and sbcl little-endian 64-bit)
+                       (when (and req-short-plan direct base-p
+                                  (>= (the fixnum (- end start)) minimum-width)
+                                  (< (the fixnum (- end start)) 256))
+                         (unless (if req-short-probe
+                                     (funcall (the function req-short-probe) req-short-plan text start end)
+                                     (are-short-literal-swar-search req-short-plan text start end))
+                           (return-from hit nil)))
                        (when (and whole-small-dfa direct base-p
                                   (zerop start) (= end (length (the simple-base-string text))) (< end 256))
                          (unless (are-small-dfa-match-p whole-small-dfa text)
                            (return-from hit nil)))
-                       (when (and direct req-lit (not (and whole-small-dfa base-p (zerop start) (< end 256))))
+                       (when (and direct req-lit
+                                  (not (and base-p (< (the fixnum (- end start)) 256)
+                                            (or req-short-plan (and whole-small-dfa (zerop start))))))
                          (let ((candidate (cond ((not req-first) start)
                                                 (base-p
                                                  (are-byte-position req-first text start end))
