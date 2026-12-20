@@ -4778,11 +4778,7 @@ A right-hand state retains only the best split reaching it at the current offset
                (anchor-plan
                 (are-short-literal-search anchor-plan text start limit))
                (t
-                (let* ((probe *are-vector-probe-short-pair*)
-                       (end (1+ (- limit width))))
-                  (if (and probe (<= 2 width 3) (>= (- end start) 32))
-                      (funcall probe text start end packed width)
-                      (are-short-literal-find text start limit packed width))))))
+                (are-short-literal-find text start limit packed width))))
            (found (start end)
              (declare (type fixnum start end))
              (return-from are-match-literal-run
