@@ -170,6 +170,7 @@ input lanes are OR'd with #x20 before range testing."
                  (let ((data (sb-sys:vector-sap text))
                        (bsap (sb-sys:vector-sap buf)))
                    (declare (ignorable data))
+                   (declare (ignorable data))
                    (if fold-ascii-p
                        (let ((bit (sb-simd-avx2:s32.8-sap-ref bsap 16)))
                          (scan 8 sb-simd-avx2:s32.8-sap-ref
@@ -286,6 +287,7 @@ SIMPLE-BASE-STRING, and C0..C3 <= #x7fffffff for (SIMPLE-ARRAY CHARACTER (*))."
                  (let ((data (sb-sys:vector-sap text))
                        (tsap (sb-sys:vector-sap tbl))
                        (folded (logior c0 32)))
+                   (declare (ignorable data))
                    (cond
                      ;; Exact 2-byte set differing only in bit 5 (e.g. ASCII case-folded letter).
                      ((and (= (logior c1 32) folded)
@@ -338,6 +340,7 @@ SIMPLE-BASE-STRING, and C0..C3 <= #x7fffffff for (SIMPLE-ARRAY CHARACTER (*))."
                (sb-sys:with-pinned-objects (text buf)
                  (let ((data (sb-sys:vector-sap text))
                        (bsap (sb-sys:vector-sap buf)))
+                   (declare (ignorable data))
                    (scan-wide
                     (sb-simd-avx2:s32.8-sap-ref bsap 0) (sb-simd-avx2:s32.8-sap-ref bsap 8)
                     (sb-simd-avx2:s32.8-sap-ref bsap 16) (sb-simd-avx2:s32.8-sap-ref bsap 24))))))))
@@ -426,6 +429,7 @@ i in [START, END), C0/C1 < 256 for SIMPLE-BASE-STRING, C0/C1 <= #x7fffffff for
                (sb-sys:with-pinned-objects (text buf)
                  (let ((data (sb-sys:vector-sap text))
                        (bsap (sb-sys:vector-sap buf)))
+                   (declare (ignorable data))
                    (declare (ignorable data))
                    (cond
                      ((or fold0 fold1)
