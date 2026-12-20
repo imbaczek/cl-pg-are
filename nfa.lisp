@@ -1567,7 +1567,7 @@ using precomputed rare-pair probe vector PAIR."
                 return cand))))
 
 (defun are-tree-literal-anchor (tree fold)
-  "Build an interior/suffix literal anchor plan for an assertion-free sequence."
+  "Build an interior/suffix literal anchor plan for a lookaround-free sequence."
   (let ((node tree))
     (loop while (and (consp node)
                      (or (eq (first node) :capture)
@@ -2309,16 +2309,22 @@ assertion-free greedy NFAs."
                            ((simple-array character (*))
                             (probe-loop start))))))
 
-(defun are-tree-edge-ascii-mask (node from-end-p)
+(defun are-tree-edge-ascii-mask (node from-end-p &optional fold)
   "Return (VALUES LO HI ALL-ASCII-P) for the first (or last, if FROM-END-P) character of NODE.
 LO covers ASCII [0..63], HI covers ASCII [64..127]. ALL-ASCII-P is T only when every
 possible edge character is strictly ASCII (< 128)."
   (let ((lo 0) (hi 0) (ok t))
-    (labels ((add-code (c)
+    (labels ((add-raw (c)
+               (if (< c 64)
+                   (setf lo (logior lo (ash 1 c)))
+                   (setf hi (logior hi (ash 1 (- c 64))))))
+             (add-code (c)
                (if (< c 128)
-                   (if (< c 64)
-                       (setf lo (logior lo (ash 1 c)))
-                       (setf hi (logior hi (ash 1 (- c 64)))))
+                   (progn
+                     (add-raw c)
+                     (when fold
+                       (cond ((<= 65 c 90) (add-raw (+ c 32)))
+                             ((<= 97 c 122) (add-raw (- c 32))))))
                    (setf ok nil)))
              (walk (n)
                (when ok
@@ -4762,10 +4768,7 @@ A right-hand state retains only the best split reaching it at the current offset
              (declare (type fixnum start limit))
              (cond
                (anchor-plan
-                (let ((probe *are-vector-probe-short-literal*))
-                  (if probe
-                      (funcall (the function probe) anchor-plan text start limit)
-                      (are-short-literal-swar-search anchor-plan text start limit))))
+                (are-short-literal-search anchor-plan text start limit))
                (t
                 (let* ((probe *are-vector-probe-short-pair*)
                        (end (1+ (- limit width))))
@@ -5348,7 +5351,9 @@ and optional outer word-boundary escapes (\\y, \\Y, \\m, \\M) around (?:...)."
                            (probe-loop ,(if base-p 32 8)
                                        (funcall (the function probe-chars)
                                                 text pos limit start-codes start-count start-fold-p)))
-                          ((and probe-run range-low (>= (- end start) ,(if base-p 32 8)))
+                          ((and probe-run range-low
+                                (not (and poll (> min-len 2048)))
+                                (>= (- end start) ,(if base-p 32 8)))
                            (let ((pos start)
                                  (lo (the (integer 0 127) range-low))
                                  (hi (the (integer 0 127) range-high)))
@@ -5367,11 +5372,13 @@ and optional outer word-boundary escapes (\\y, \\Y, \\m, \\M) around (?:...)."
                                                       for c of-type (unsigned-byte 32) =
                                                                                        (char-code (if range-fold-p (are-fold-c ch) ch))
                                                       while (<= lo c hi)
-                                                      do (incf run-end))
+                                                      do (when (and poll (zerop (logand run-end 4095))) (funcall poll))
+                                                         (incf run-end))
                                                 (let ((run-limit (- run-end min-len)))
                                                   (declare (type fixnum run-limit))
                                                   (loop for q of-type fixnum from p to run-limit
-                                                        do (try-at q)))
+                                                        do (when (and poll (zerop (logand q 4095))) (funcall poll))
+                                                           (try-at q)))
                                                 (setf pos (1+ run-end))))
                                             (progn
                                               (let ((tail-start (- (the fixnum rest) (the fixnum run))))

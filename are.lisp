@@ -935,6 +935,16 @@ The final load stays in bounds and masks lanes already visited."
                               (check8 last-pair (the (integer 0 7) (- index last-pair))))))))
         nil))))
 
+#+(and sbcl little-endian 64-bit)
+(declaim (inline are-short-literal-search))
+#+(and sbcl little-endian 64-bit)
+(defun are-short-literal-search (plan text start end)
+  "Search a validated simple-base-string slice [START, END) with PLAN via SIMD or SWAR."
+  (let ((probe *are-vector-probe-short-literal*))
+    (if probe
+        (funcall (the function probe) plan text start end)
+        (are-short-literal-swar-search plan text start end))))
+
 #+(and linux sb-unicode)
 (sb-alien:define-alien-routine ("wmemchr" are-wmemchr) sb-alien:system-area-pointer
   (chars sb-alien:system-area-pointer) (code sb-alien:int) (length sb-alien:size-t))

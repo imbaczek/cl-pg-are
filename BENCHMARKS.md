@@ -28,6 +28,14 @@ consed per subject. Foreign allocations fall outside that count. The
 UnicodeData comparison measures the effect of using caller-supplied capture
 buffers with `scan-into`.
 
+The README also includes a 36-case AVX2 re-run at commit `53563b8` (SBCL
+2.6.11.396, Rust `regex` 1.13.2, PCRE2 10.42 JIT) covering the 21 stock
+10 MiB fixtures, 5 holdouts, 4 C-source suites, and 6 row suites (using
+4,096 synthetic UnicodeData-shaped rows and 1,024 synthetic log rows).
+In that re-run, Rust was omitted on lookahead and backreference cases as
+well as the 5 multi-capture row suites (`python-def`, `rust-test-attribute`,
+`c-function-end`, `rebar-log-5-captures`, and `rebar-ucd-15-captures`).
+
 ## Large-subject throughput
 
 The sweep compared pg-are with CL-PPCRE, one-more-re-nightmare with SIMD, Rust
