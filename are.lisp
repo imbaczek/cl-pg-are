@@ -186,8 +186,8 @@ Return a PostgreSQL diagnostic in place of the offset for an invalid prefix."
 
 (defmacro %with-string-layout (text &body body)
   `(%string-layout-case ,text
-     (simple-base-string ,@body)
-     ((simple-array character (*)) ,@body)))
+                        (simple-base-string ,@body)
+                        ((simple-array character (*)) ,@body)))
 
 (defun %make-lock (&optional name)
   (declare (ignorable name))
@@ -919,10 +919,10 @@ The final load stays in bounds and masks lanes already visited."
                                for pos of-type fixnum = (+ base lane)
                                while (<= pos limit)
                                for word of-type (unsigned-byte 64) =
-                                 (if (<= pos last-word)
-                                     (sb-sys:sap-ref-64 data pos)
-                                     (ash (sb-sys:sap-ref-64 data last-word)
-                                          (* (the (integer -7 -1) (- last-word pos)) 8)))
+                                                                   (if (<= pos last-word)
+                                                                       (sb-sys:sap-ref-64 data pos)
+                                                                       (ash (sb-sys:sap-ref-64 data last-word)
+                                                                            (* (the (integer -7 -1) (- last-word pos)) 8)))
                                when (= packed (logand mask word))
                                  do (return-from are-short-literal-swar-search pos)
                                do (setf candidates (logand candidates (1- candidates))))))))
@@ -1001,7 +1001,7 @@ The final load stays in bounds and masks lanes already visited."
                                    (setf until-poll 4096))))
                         always ,(if fold
                                     '(char= (are-fold-c (char pattern index))
-                                            (are-fold-c (char text target)))
+                                      (are-fold-c (char text target)))
                                     '(char= (char pattern index) (char text target)))))
                (scan (fold)
                  `(let* ((first-char (char pattern first))

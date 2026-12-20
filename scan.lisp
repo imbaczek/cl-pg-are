@@ -87,7 +87,7 @@ an NFA/sequence capture plan within +ARE-COMPILE-WORK-LIMIT+."
             ;; An earlier capture is a dissection boundary for later captures.
             ;; Keep the original capture tree intact when building the layout.
             (let* ((program (are-build-capture-sequence (list :sequence tree) fold lookarounds
-                                                       (not (null lookarounds)) t))
+                                                        (not (null lookarounds)) t))
                    (steps (when program (are-capture-sequence-steps program)))
                    (entries (when (and steps (null (rest steps)))
                               (are-capture-sequence-step-nested-captures (first steps)))))
@@ -117,7 +117,7 @@ an NFA/sequence capture plan within +ARE-COMPILE-WORK-LIMIT+."
                   (scan-capture-layout-lookarounds layout) subject nil nil
                   (lambda ()
                     (are-store-nested-captures (scan-capture-layout-entries layout) subject begin end
-                                              local-starts local-ends nil origins next-origins budget)
+                                               local-starts local-ends nil origins next-origins budget)
                     t)
                   *are-backref-frontier*))
                ;; Nested splits reuse two endpoint bitsets within this span.
@@ -479,21 +479,21 @@ ASCII letter-pair classes like [Nn][Oo][Qq][Aa]) that every match of NODE must c
                               when (tail-matches-p hit) return t
                                 do (setf pos (1+ (the fixnum hit)))))))
         (%string-layout-case text
-          (simple-base-string
-           #+(and little-endian 64-bit sb-unicode)
-           (when (and (not fold-first) (< code 128))
-             (return-from scan-prefilter-find-folded-literal
-               (if (>= (- search-end start) 8)
-                   (do-swar-byte-masks
-                       (base mask text start search-end (swar-broadcast code) :ascii t)
-                     (do-swar-mask-hits (hit base mask)
-                       (when (tail-matches-p hit)
-                         (return-from scan-prefilter-find-folded-literal t))))
-                   (loop for pos of-type fixnum from start below search-end
-                         when (and (= (char-code (char text pos)) code) (tail-matches-p pos))
-                           return t))))
-           (search-loop))
-          ((simple-array character (*)) (search-loop)))))))
+                             (simple-base-string
+                              #+(and little-endian 64-bit sb-unicode)
+                              (when (and (not fold-first) (< code 128))
+                                (return-from scan-prefilter-find-folded-literal
+                                  (if (>= (- search-end start) 8)
+                                      (do-swar-byte-masks
+                                          (base mask text start search-end (swar-broadcast code) :ascii t)
+                                        (do-swar-mask-hits (hit base mask)
+                                          (when (tail-matches-p hit)
+                                            (return-from scan-prefilter-find-folded-literal t))))
+                                      (loop for pos of-type fixnum from start below search-end
+                                            when (and (= (char-code (char text pos)) code) (tail-matches-p pos))
+                                              return t))))
+                              (search-loop))
+                             ((simple-array character (*)) (search-loop)))))))
 
 (defun scan-prefilter-find-char-pair (text start end char0 delta char1)
   "Return T if CHAR0 (and CHAR1 at +DELTA when DELTA is non-NIL) occurs in TEXT[START, END)."
@@ -1129,7 +1129,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
   ;; A one-character repeat has a unique split if it excludes every
   ;; possible first character of its mandatory successor.
   (let ((node (loop for child = (are-nfa-unwrap-singleton-sequences node)
-                       then (are-nfa-unwrap-singleton-sequences (second child))
+                      then (are-nfa-unwrap-singleton-sequences (second child))
                     while (and (consp child) (eq (first child) :capture))
                     finally (return child)))
         (code (are-leading-exact-code next-node)))
@@ -1176,7 +1176,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
   (when tail-nodes
     (or (direct-vm-delimited-repeat-p node (first tail-nodes))
         (let ((inner (loop for child = (are-nfa-unwrap-singleton-sequences node)
-                                then (are-nfa-unwrap-singleton-sequences (second child))
+                             then (are-nfa-unwrap-singleton-sequences (second child))
                            while (and (consp child) (eq (first child) :capture))
                            finally (return child))))
           (when (and (consp inner) (eq (first inner) :repeat))
@@ -1255,7 +1255,7 @@ enclosing :longer repeat whose outer preference governs), preference-invariant
                     (or (not capture) (direct-vm-width-ordered-seq-p prefix tail)))
           return nil
         when capture do (setf prefix (rest tail))
-        finally (return t)))
+          finally (return t)))
 
 (defun direct-vm-eligible-p (node &optional ignore-invariant)
   "Check that NODE uses only constructs where single-pass backtracking matches ARE semantics."
@@ -2608,7 +2608,7 @@ of CLASS2."
                                                  (return-from match-block (finish-match)))
                                                (loop for i of-type fixnum from 0 below plen
                                                      for c of-type (unsigned-byte 32) =
-                                                       (char-code (char subject (the fixnum (+ from i))))
+                                                                                      (char-code (char subject (the fixnum (+ from i))))
                                                      do (when (and fold (<= 65 c 90)) (incf c 32))
                                                         (unless (= c (aref pbytes i))
                                                           (return-from match-block nil)))
@@ -2616,7 +2616,7 @@ of CLASS2."
                                              (progn
                                                (loop for i of-type fixnum from 0 below plen
                                                      for c of-type (unsigned-byte 32) =
-                                                       (char-code (char subject (the fixnum (+ from i))))
+                                                                                      (char-code (char subject (the fixnum (+ from i))))
                                                      do (when (and fold (<= 65 c 90)) (incf c 32))
                                                         (unless (= c (aref pbytes i))
                                                           (return-from match-block nil)))

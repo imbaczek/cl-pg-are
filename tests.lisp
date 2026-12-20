@@ -200,9 +200,9 @@
                 (eq :cancelled
                     (catch 'cancel
                       (funcall api pattern text :workspace workspace
-                               :poll (lambda ()
-                                       (when (>= (incf polls) cancel-after)
-                                         (throw 'cancel :cancelled))))
+                                                :poll (lambda ()
+                                                        (when (>= (incf polls) cancel-after)
+                                                          (throw 'cancel :cancelled))))
                       :completed))
                 () "~A completed before polling enough to cancel on ~D characters."
                 api (length text))
@@ -873,7 +873,7 @@
                   () "Wrong capture dissection for ~s on ~s" pattern subject)
           (assert (equal (list (1+ begin) (1+ finish) (length starts))
                          (multiple-value-list (scan-into scanner-into text starts ends
-                                                          :start 1 :end end))))
+                                                         :start 1 :end end))))
           (assert (equalp starts (shift expected-starts)))
           (assert (equalp ends (shift expected-ends))))))))
 
@@ -1332,7 +1332,7 @@
                       (lambda () (match-p re-br "a-a" :workspace small-ws))
                       (lambda () (match-span re-macro "int x;" :workspace small-ws))))
       (assert (nth-value 1 (ignore-errors (funcall fn)))))))
-  (defun test-phase2-vm-and-compile-paths ()
+(defun test-phase2-vm-and-compile-paths ()
   ;; Anchored direct-VM unique-end patterns, scan-into zero-clobber & slice offsets,
   ;; and backtracking through repeated prefix tags.
   (let* ((re-def "^[ 	]*(?:async )?def ([A-Za-z_][A-Za-z_0-9]*)\\(([^()]*)\\)[ 	]*:")
@@ -1465,7 +1465,7 @@
                                               (pg-are::are-nfa-assertions nfa)
                                               (length (pg-are::are-nfa-atoms nfa))
                                               (pg-are::are-nfa-fold nfa))))))))))
-  (defun test-phase3-long-poles ()
+(defun test-phase3-long-poles ()
   ;; 1. Word-boundary and multiline assertion-aware literal-anchor & required-prefix prefilters.
   (let ((re-wb (compile-pattern "\\yMemoryContextReset\\y" :capture nil))
         (re-ml (compile-pattern "(?n)^#define[ 	]+[A-Z_]+" :capture nil))
@@ -1590,7 +1590,7 @@
         (assert (and (= ms 4) (= me 22) (= n 2)))
         (assert (string= "example.com" (subseq u-opt (svref s2 0) (svref e2 0))))
         (assert (and (null (svref s2 1)) (null (svref e2 1))))))))
-  (defun test-phase4-backrefs-and-multiline ()
+(defun test-phase4-backrefs-and-multiline ()
   ;; 1. Fast ASCII backreferences: :delimited-tag and :word-dup.
   (let ((re-html (compile-pattern "<([a-z]+)>[^<]*</\\1>"))
         (re-dup (compile-pattern "\\m([a-z]{3,}) \\1\\M"))
@@ -1642,6 +1642,7 @@
         (assert (and (= ms 2) (= n 1) (string= "#define SLICE_DEF" (subseq mid ms me))))
         (assert (string= "SLICE_DEF" (subseq mid (svref s1 0) (svref e1 0)))))
       (multiple-value-bind (ms me cs ce) (scan sc-ml disp)
+        (declare (ignore me))
         (assert (and (= ms 0) (string= "SLICE_DEF" (subseq disp (svref cs 0) (svref ce 0))))))
       ;; Miss leaves output vectors untouched.
       (setf (svref s1 0) :untouched)
@@ -1687,8 +1688,8 @@
       (assert (eq (svref s1 0) :untouched))
       ;; Uncaptured variant (len < 8 prefix, scalar fallback).
       (assert (equalp '(0 17 #() #()) (multiple-value-list (scan sc-uncap "HOST: example.com ok")))))))
-  ;; Verify invalid workspace errors still trigger on fast paths.
-  (defun run-tests ()
+;; Verify invalid workspace errors still trigger on fast paths.
+(defun run-tests ()
   (assert (zerop (pg-are::are-lookaround-list-frontier-size nil)))
   ;; Without a lock, an uninitialized cache must stay private to each call.
   (let ((cell nil))

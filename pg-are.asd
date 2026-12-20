@@ -1,6 +1,6 @@
 (asdf:defsystem "pg-are"
   :description "Fast PostgreSQL advanced regular expressions for Common Lisp"
-  :version "1.0.0"
+  :version "1.1.0"
   :license "PostgreSQL License with Spencer and Tcl notices (see LICENSE and are.lisp)"
   :in-order-to ((asdf:test-op (asdf:test-op "pg-are/tests")))
   :serial t
@@ -51,7 +51,7 @@
   :depends-on ("pg-are")
   :serial t
   :components ((:file "tests") (:file "rebar-tests")
-               (:file "postgres-cases") (:file "postgres-tests"))
+                               (:file "postgres-cases") (:file "postgres-tests"))
   :perform (asdf:test-op (op system)
                          (declare (ignore op system))
                          (uiop:symbol-call :pg-are-tests :run-tests)

@@ -529,20 +529,20 @@ and SWAR/scalar for shorter slices."
                                        for pos of-type fixnum = (+ base lane)
                                        while (<= pos limit)
                                        for word of-type (unsigned-byte 64) =
-                                         (if (<= pos last-word)
-                                             (sb-sys:sap-ref-64 data pos)
-                                             (ash (sb-sys:sap-ref-64 data last-word)
-                                                  (* (the (integer -7 -1) (- last-word pos)) 8)))
+                                                                           (if (<= pos last-word)
+                                                                               (sb-sys:sap-ref-64 data pos)
+                                                                               (ash (sb-sys:sap-ref-64 data last-word)
+                                                                                    (* (the (integer -7 -1) (- last-word pos)) 8)))
                                        when (= packed (logand mask word))
                                          do (return-from done32 pos)
                                        do (setf m (logand m (1- m)))))))
                         (declare (notinline verify))
                         (loop while (<= index last-vec32)
                               for m of-type (unsigned-byte 32) =
-                                (sb-simd-avx2:u8.32-movemask
-                                 (sb-simd-avx2:u8.32-and
-                                  (sb-simd-avx2:s8.32= (sb-simd-avx2:s8.32-sap-ref p0 index) v0)
-                                  (sb-simd-avx2:s8.32= (sb-simd-avx2:s8.32-sap-ref p1 index) v1)))
+                                                               (sb-simd-avx2:u8.32-movemask
+                                                                (sb-simd-avx2:u8.32-and
+                                                                 (sb-simd-avx2:s8.32= (sb-simd-avx2:s8.32-sap-ref p0 index) v0)
+                                                                 (sb-simd-avx2:s8.32= (sb-simd-avx2:s8.32-sap-ref p1 index) v1)))
                               when (plusp m)
                                 do (verify index m)
                               do (incf index 32))
@@ -556,7 +556,7 @@ and SWAR/scalar for shorter slices."
                             (when (plusp m)
                               (verify index m)))))))
                   nil)
-                (sb-simd-avx:vzeroupper)))))
+              (sb-simd-avx:vzeroupper)))))
       (let ((last-vec16 (- end 16 max-pos)))
         (declare (type fixnum last-vec16))
         (when (>= last-vec16 start)
@@ -582,20 +582,20 @@ and SWAR/scalar for shorter slices."
                                  for pos of-type fixnum = (+ base lane)
                                  while (<= pos limit)
                                  for word of-type (unsigned-byte 64) =
-                                   (if (<= pos last-word)
-                                       (sb-sys:sap-ref-64 data pos)
-                                       (ash (sb-sys:sap-ref-64 data last-word)
-                                            (* (the (integer -7 -1) (- last-word pos)) 8)))
+                                                                     (if (<= pos last-word)
+                                                                         (sb-sys:sap-ref-64 data pos)
+                                                                         (ash (sb-sys:sap-ref-64 data last-word)
+                                                                              (* (the (integer -7 -1) (- last-word pos)) 8)))
                                  when (= packed (logand mask word))
                                    do (return-from are-vector-probe-short-literal pos)
                                  do (setf m (logand m (1- m)))))))
                   (declare (notinline verify))
                   (loop while (<= index last-vec16)
                         for m of-type (unsigned-byte 32) =
-                          (sb-simd-avx:u8.16-movemask
-                           (sb-simd-avx:u8.16-and
-                            (sb-simd-avx:s8.16= (sb-simd-avx:s8.16-sap-ref p0 index) v0)
-                            (sb-simd-avx:s8.16= (sb-simd-avx:s8.16-sap-ref p1 index) v1)))
+                                                         (sb-simd-avx:u8.16-movemask
+                                                          (sb-simd-avx:u8.16-and
+                                                           (sb-simd-avx:s8.16= (sb-simd-avx:s8.16-sap-ref p0 index) v0)
+                                                           (sb-simd-avx:s8.16= (sb-simd-avx:s8.16-sap-ref p1 index) v1)))
                         when (plusp m)
                           do (verify index m)
                         do (incf index 16))

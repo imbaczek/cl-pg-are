@@ -9,10 +9,10 @@
                 (&optional (frontier-size 0) (endpoint-size 0) (capture-size +are-capture-slots+)
                    (repeat-size 512) (repeat-retain-limit 0)
                  &aux (starts (make-array capture-size :element-type 'fixnum))
-                      (ends (make-array capture-size :element-type 'fixnum))
-                      (frontier (make-array frontier-size :element-type 'fixnum))
-                      (endpoints (make-array endpoint-size :element-type 'bit))
-                      (repeat-stack (make-array repeat-size :element-type 'fixnum)))))
+                   (ends (make-array capture-size :element-type 'fixnum))
+                   (frontier (make-array frontier-size :element-type 'fixnum))
+                   (endpoints (make-array endpoint-size :element-type 'bit))
+                   (repeat-stack (make-array repeat-size :element-type 'fixnum)))))
   "Reusable scratch for one active compiled match."
   (starts (make-array 0 :element-type 'fixnum) :type (simple-array fixnum (*)))
   (ends (make-array 0 :element-type 'fixnum) :type (simple-array fixnum (*)))
@@ -1286,7 +1286,7 @@ The second value is true when the rewrite removes every reference."
 
 (declaim (inline call-with-are-backref-scratch))
 (defun call-with-are-backref-scratch (needed wide-variable-p text workspace function
-                                    &optional dissection-width)
+                                      &optional dissection-width)
   (declare (dynamic-extent function))
   (let* ((*are-backref-frontier*
            (when (plusp needed)

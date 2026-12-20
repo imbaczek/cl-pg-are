@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+mapfile -d '' staged_files < <(
+    git diff --cached --name-only -z --diff-filter=ACMR -- \
+        '*.lisp' '*.asd'
+)
+
+if ((${#staged_files[@]} == 0)); then
+    exit 0
+fi
+
+mallet="$(git rev-parse --path-format=absolute --git-common-dir)/tools/mallet"
+if [[ ! -x "$mallet" ]] && ! mallet=$(command -v mallet); then
+    printf '%s\n' \
+        'pre-commit: Mallet is required for staged Lisp files.' \
+        'Install Mallet into .git/tools/mallet or on PATH.' >&2
+    exit 1
+fi
+
+temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/pg-are-pre-commit.XXXXXX")
+trap 'rm -rf "$temp_dir"' EXIT
+
+format_files=()
+for staged_path in "${staged_files[@]}"; do
+    temp_path="$temp_dir/$staged_path"
+    mkdir -p "$(dirname "$temp_path")"
+    git show ":$staged_path" > "$temp_path"
+    format_files+=("$temp_path")
+done
+
+if ! "$repo_root/tools/format.sh" --check -- "${format_files[@]}"; then
+    printf '%s\n' \
+        'pre-commit: formatting check failed for staged Lisp files.' \
+        'Run the formatter on these staged paths, then stage them again:' >&2
+    printf '  %s\n' "${staged_files[@]}" >&2
+    printf '%s\n' '  tools/format.sh <file...>' >&2
+    exit 1
+fi
+
+if git cat-file -e :.mallet.lisp; then
+    git show :.mallet.lisp > "$temp_dir/.mallet.lisp"
+fi
+
+if ! (
+    cd "$temp_dir"
+    "$mallet" --format line --fail-on warning "${staged_files[@]}"
+); then
+    printf '%s\n' 'pre-commit: Mallet failed on staged Lisp files.' >&2
+    exit 1
+fi
