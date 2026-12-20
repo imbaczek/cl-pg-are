@@ -331,6 +331,19 @@ PostgreSQL's native C engine across 21 large-haystack workloads (9 at 10 GiB):
   RSS), with **0 bytes** of Lisp heap allocation during measured `pg-are` runs
   at all four sizes.
 
+### Non-SBCL performance (`v1.2.0`)
+
+Without SBCL's AVX2/SWAR backends, `v1.2.0` adds portable ASCII
+Boyer-Moore-Horspool literal search and pre-flattened 128-byte 2-/3-byte Teddy
+prefilter masks for `simple-base-string` (same warmed best-of-3 microbenchmark,
+identical iteration counts; `SBCL` keeps its existing AVX2/SWAR paths):
+
+| Case | SBCL 2.6.11.396 | CCL 1.14 | ECL 21.2.1 | ABCL 1.9.2 | CLISP 2.49.93+ |
+|---|---:|---:|---:|---:|---:|
+| `lit-miss` (`50× 184 KB`) | 0.12 ms | 37.8 → **3.2 ms** (12×) | 125 → **4.0 ms** (31×) | 362 → **51 ms** (7.1×) | 185 → **47 ms** (3.9×) |
+| `lit-ci` (`20× 184 KB`) | 0.05 ms | 35.3 → **2.0 ms** (18×) | 118 → **3.0 ms** (39×) | 308 → **39 ms** (7.9×) | 168 → **47 ms** (3.5×) |
+| `word-boundary` (`5× 92 KB`) | 0.30 ms | 38.8 → **3.1 ms** (13×) | 135 → **4.0 ms** (34×) | 1,289 → **23 ms** (56×) | 831 → **35 ms** (24×) |
+
 See [Benchmark methodology](BENCHMARKS.md) for workload selection,
 correctness checks, and measurement details.
 

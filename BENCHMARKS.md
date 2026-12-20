@@ -57,3 +57,11 @@ subjects. For these ASCII fixtures, the Lisp and Rust engines used
 one-byte subject representations and PostgreSQL's C engine used four-byte
 characters. The SBCL allocation figure measures Lisp heap allocation during
 the timed searches, so it excludes subject preparation.
+
+## Multi-Lisp microbenchmark (`v1.2.0`)
+
+The non-SBCL comparison in the README warmed each scanner once, verified
+identical match counts across all five implementations, and took the minimum
+wall time across three batches of fixed iteration counts on ASCII
+`base-string` log subjects (`needle_not_present_xyz`, `(?i)postgresql`, and
+`\merror\M|\mwarning\M|\mnotice\M`).
